@@ -7,7 +7,7 @@
     GETPUBKEY(dec_id)                 只读 OTP 公钥
     上位机生成/指定 16B SM4 密钥
     用 OTP 公钥做 SM2 包裹
-    KEY_IMPORT(target=5, dec_id, 1, wrapped)
+    KEY_IMPORT(target=5, dec_id, 1, wrapped[, 口令])
     EXPORT_KEY(5,1) 导出并比对
     0x40 ECB 加密/解密验证导入密钥
 
@@ -28,7 +28,7 @@ from common.wsl import maybe_relaunch
 maybe_relaunch(__file__)
 
 from common.link import (  # noqa: E402
-    Link, CMD_KEY_LOAD, CMD_KEY_IMPORT, ID_TMP_SM4, hex_bytes,
+    Link, CMD_GET_INFO, CMD_KEY_LOAD, CMD_KEY_IMPORT, ID_TMP_SM4, hex_bytes,
 )
 from common.sm2_crypto import fixed_k, sm2_encrypt  # noqa: E402
 from common.sm2_tools import getpub  # noqa: E402
@@ -50,7 +50,7 @@ def main():
     ap.add_argument("--key", default=None,
                     help="可选：导入的 16B SM4 密钥 hex（32 个 hex 字符）")
     ap.add_argument("--password", default=None,
-                    help="可选：OTP 口令；先 KEY_LOAD 只读加载 OTP 密钥到 SRAM")
+                    help="OTP 口令，用于 KEY_LOAD。固件要求时也随 KEY_IMPORT 发送。")
     ap.add_argument("--show-key", action="store_true",
                     help="报告/控制台显示导入的临时 SM4 密钥")
     ap.add_argument("--timeout", type=float, default=30.0)
@@ -81,12 +81,23 @@ def main():
           flush=True)
     link = Link(args.port, args.baud)
     row = {"ok": False}
+    import_authorization = b""
     try:
         if pwd is not None:
+            info = link.command(CMD_GET_INFO)
+            if not info or info[0] != CMD_GET_INFO or info[1] != 0 or len(info[2]) != 4:
+                raise SystemExit("GET_INFO 失败，停止导入")
+            features = info[2][2]
             res = link.command(CMD_KEY_LOAD, bytes([args.dec_id]) + pwd)
             row["key_load_status"] = ("timeout" if res is None
                                       else "0x%02X" % res[1])
             row["key_load_ok"] = bool(res and res[1] == 0)
+            if features & 0x04:
+                if not row["key_load_ok"] or len(res[2]) != 16:
+                    raise SystemExit('KEY_LOAD did not return a 16-byte import token')
+                import_authorization = res[2]
+            elif features & 0x02:
+                import_authorization = pwd
             print("  KEY_LOAD(%d): %s（只读加载 OTP→SRAM）"
                   % (args.dec_id, row["key_load_status"]), flush=True)
         else:
@@ -109,7 +120,7 @@ def main():
             print("  包裹密文长度: %d B" % len(wrapped), flush=True)
 
             res = link.command(CMD_KEY_IMPORT,
-                               bytes([ID_TMP_SM4, args.dec_id, 1]) + wrapped)
+                               bytes([ID_TMP_SM4, args.dec_id, 1]) + wrapped + import_authorization)
             row["import_status"] = ("timeout" if res is None
                                     else "0x%02X" % res[1])
             row["import_ok"] = bool(res and res[1] == 0)

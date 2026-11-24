@@ -2,6 +2,7 @@
 #include "cmd_uart.h"
 #include "asm_swint.h"
 #include "otp_patch.h"
+#include "v2_swint_request.h"
 #include "ls_hal_otp_ctrl.h"
 #include "ls_hal_sm4.h"
 #include "ls_soc_gpio.h"
@@ -14,8 +15,7 @@
 typedef int8_t (*cmd_handler_t)(const uint8_t *in, uint16_t in_len,
                                 uint8_t *out, uint16_t *out_len);
 
-static bool s_authed;
-static char s_pwd[33];
+#define PASSWORD_BYTES 33
 static uint32_t s_busy_depth;
 
 /* ---------- PA05 运算状态 ----------
@@ -44,35 +44,37 @@ static int8_t map_status(int ret)
     return (int8_t)ret;
 }
 
-static void session_clear(void)
+static void clear_password(char *pwd)
 {
-    memset(s_pwd, 0, sizeof(s_pwd));
-    s_authed = false;
+    volatile char *bytes = pwd;
+
+    for (size_t i = 0; i < PASSWORD_BYTES; i++)
+        bytes[i] = 0;
 }
 
-/* 请求里的口令不带 '\0'，这里拷贝并补上 */
-static int8_t copy_password(const uint8_t *in, uint16_t in_len, char *pwd)
+/* 口令帧内没有 NUL。V2 要鉴权时，保留它能读取的前 33 字节，
+ * 由 V2 拒绝超长口令。
+ */
+static int8_t copy_password(const uint8_t *in, uint16_t in_len, char *pwd,
+                            bool forward_overlong)
 {
-    if (in_len < 12 || in_len > 32) {
+    if ((!forward_overlong && in_len >= PASSWORD_BYTES) || memchr(in, 0, in_len))
         return ACK_ERR_INVALID_ID;
+
+    if (in_len >= PASSWORD_BYTES) {
+        memcpy(pwd, in, PASSWORD_BYTES);
+    } else {
+        memcpy(pwd, in, in_len);
+        pwd[in_len] = '\0';
     }
-    memcpy(pwd, in, in_len);
-    pwd[in_len] = '\0';
     return ACK_SUCCESS;
 }
 
-/*
- * 统一取口令规则（所有需要鉴权的命令共用）：
- *   in_len == fixed_len              → 命令没带口令：必须已 AUTH，使用会话口令 s_pwd
- *   in_len == fixed_len + 12~32      → 命令尾随临时口令：仅本次使用，不改变会话
- *   其它长度                          → 参数非法
- * 同时存在时以请求里的临时口令为准，不与会话口令比较。
- * 返回 ACK_SUCCESS 时 *pwd 指向有效口令字符串。
- */
-static char s_req_pwd[33];
+/* Explicit password for this request only. */
+static char s_req_pwd[PASSWORD_BYTES];
 
 static int8_t take_password(const uint8_t *in, uint16_t in_len, uint16_t fixed_len,
-                            const char **pwd)
+                            const char **pwd, bool forward_overlong)
 {
     uint16_t pwd_len;
 
@@ -81,19 +83,14 @@ static int8_t take_password(const uint8_t *in, uint16_t in_len, uint16_t fixed_l
     }
 
     if (in_len == fixed_len) {
-        if (!s_authed) {
-            return ACK_ERR_NO_PERMISSION;   /* 既没会话也没口令 → 拒绝执行 */
-        }
-        *pwd = s_pwd;
+        *pwd = NULL;
         return ACK_SUCCESS;
     }
 
     pwd_len = (uint16_t)(in_len - fixed_len);
-    if (pwd_len < 12 || pwd_len > 32) {
+    if (copy_password(in + fixed_len, pwd_len, s_req_pwd, forward_overlong) != ACK_SUCCESS) {
         return ACK_ERR_INVALID_ID;
     }
-    memcpy(s_req_pwd, in + fixed_len, pwd_len);
-    s_req_pwd[pwd_len] = '\0';
     *pwd = s_req_pwd;
     return ACK_SUCCESS;
 }
@@ -111,26 +108,22 @@ static int8_t h_ping(const uint8_t *in, uint16_t in_len,
 static int8_t h_auth(const uint8_t *in, uint16_t in_len,
                      uint8_t *out, uint16_t *out_len)
 {
-    char pwd[33];
+    char pwd[33] = {0};
     int8_t st;
     int ret;
 
     (void)out;
     *out_len = 0;
 
-    st = copy_password(in, in_len, pwd);
+    st = copy_password(in, in_len, pwd, true);
     if (st != ACK_SUCCESS) {
+        clear_password(pwd);
         return st;
     }
 
     ret = Invoke_Check_password(pwd);
-    if (ret != ACK_SUCCESS) {
-        return map_status(ret);
-    }
-
-    memcpy(s_pwd, pwd, sizeof(s_pwd));
-    s_authed = true;
-    return ACK_SUCCESS;
+    clear_password(pwd);
+    return map_status(ret);
 }
 
 /* ---------- 0x03 LOGOUT ---------- */
@@ -138,7 +131,6 @@ static int8_t h_logout(const uint8_t *in, uint16_t in_len,
                        uint8_t *out, uint16_t *out_len)
 {
     (void)in; (void)in_len; (void)out;
-    session_clear();
     *out_len = 0;
     return ACK_SUCCESS;
 }
@@ -149,9 +141,13 @@ static int8_t h_get_info(const uint8_t *in, uint16_t in_len,
 {
     (void)in; (void)in_len;
     out[0] = 1;                        /* 协议版本 */
-    out[1] = s_authed ? 1 : 0;         /* 会话状态 */
-    out[2] = 0;
+    out[1] = 0; /* No NO3 authorization session. */
+    out[2] = NO3_FEATURE_IMPORT_PASSWORD;
+#ifdef NO3_SRAM_TEST
+    out[3] = 0x53;  /* GET_INFO identifies the SRAM fixture before mock OTP tests. */
+#else
     out[3] = 0;
+#endif
     *out_len = 4;
     return ACK_SUCCESS;
 }
@@ -161,17 +157,19 @@ static int8_t h_get_info(const uint8_t *in, uint16_t in_len,
 static int8_t h_set_password(const uint8_t *in, uint16_t in_len,
                              uint8_t *out, uint16_t *out_len)
 {
-    char pwd[33];
+    char pwd[33] = {0};
     int8_t st;
 
     (void)out;
     *out_len = 0;
 
-    st = copy_password(in, in_len, pwd);
+    st = copy_password(in, in_len, pwd, true);
     if (st != ACK_SUCCESS) {
         return st;
     }
-    return map_status(Invoke_Set_password(pwd));
+    st = map_status(Invoke_Set_password(pwd));
+    clear_password(pwd);
+    return st;
 }
 #endif
 
@@ -179,24 +177,28 @@ static int8_t h_set_password(const uint8_t *in, uint16_t in_len,
 static int8_t h_check_password(const uint8_t *in, uint16_t in_len,
                                uint8_t *out, uint16_t *out_len)
 {
-    char pwd[33];
+    char pwd[33] = {0};
     int8_t st;
 
     (void)out;
     *out_len = 0;
 
-    st = copy_password(in, in_len, pwd);
+    st = copy_password(in, in_len, pwd, true);
     if (st != ACK_SUCCESS) {
         return st;
     }
-    return map_status(Invoke_Check_password(pwd));
+    st = map_status(Invoke_Check_password(pwd));
+    clear_password(pwd);
+    return st;
 }
 
 /* ---------- 0x10 SM3 ---------- */
 static int8_t h_sm3(const uint8_t *in, uint16_t in_len,
                     uint8_t *out, uint16_t *out_len)
 {
-    Invoke_SM3_cal(in, in_len, out);
+    int ret = Invoke_SM3_cal(in, in_len, out);
+    if (ret != ACK_SUCCESS)
+        return map_status(ret);
     *out_len = 32;
     return ACK_SUCCESS;
 }
@@ -216,11 +218,6 @@ static int8_t h_genkey(const uint8_t *in, uint16_t in_len,
     }
 
     id = (key_id_x)in[0];
-    if (id != IDx_TMP_SM2_DEC &&
-        id != IDx_TMP_SM2_SIGN &&
-        id != IDx_TMP_SM4) {
-        return ACK_ERR_INVALID_ID;
-    }
 
     ret = Invoke_GenerateKey(id);
     return map_status(ret);
@@ -238,12 +235,6 @@ static int8_t h_getpubkey(const uint8_t *in, uint16_t in_len,
     }
 
     id = (key_id_x)in[0];
-    if (id != IDx_OTP_SM2_DEC &&
-        id != IDx_OTP_SM2_SIGN &&
-        id != IDx_TMP_SM2_DEC &&
-        id != IDx_TMP_SM2_SIGN) {
-        return ACK_ERR_INVALID_ID;
-    }
 
     ret = Invoke_GetPubKey(id, out);
     if (ret != ACK_SUCCESS) {
@@ -258,34 +249,25 @@ static int8_t h_getpubkey(const uint8_t *in, uint16_t in_len,
 static int8_t h_sm4_export(const uint8_t *in, uint16_t in_len,
                            uint8_t *out, uint16_t *out_len)
 {
-    key_id_x id;
-    bool std;
-    uint32_t key_len;
-    uint32_t ct_len;
+    struct otp_export_request request = {
+        .ciphertext = out, .capacity = CMD_MAX_DATA,
+    };
     int ret;
 
-    if (in_len != 2) {
+    if (in_len < 2)
         return ACK_ERR_INVALID_ID;
-    }
 
-    id = (key_id_x)in[0];
-    std = (in[1] != 0);
-    if (id < IDx_OTP_SM4 || id > IDx_TMP_SM4) {
-        return ACK_ERR_INVALID_ID;
-    }
+    request.id = (key_id_x)in[0];
+    request.standard_mode = in[1];
+    ret = take_password(in, in_len, 2, &request.password, request.id == IDx_OTP_SM4);
+    if (ret != ACK_SUCCESS)
+        return ret;
 
-    key_len = (id == IDx_OTP_SM4 || id == IDx_TMP_SM4) ? 16 : 32;
-    ct_len = 0x40 + 0x20 + key_len;
-    if (ct_len > CMD_MAX_DATA) {
-        return CMD_ERR_TOO_LONG;
-    }
-
-    ret = Invoke_ExportKey(id, out, std);
-    if (ret != ACK_SUCCESS) {
+    ret = Invoke_ExportKey(&request);
+    if (ret != ACK_SUCCESS)
         return map_status(ret);
-    }
 
-    *out_len = ct_len;
+    *out_len = (request.id == IDx_OTP_SM4 || request.id == IDx_TMP_SM4) ? 112 : 128;
     return ACK_SUCCESS;
 }
 
@@ -293,39 +275,28 @@ static int8_t h_sm4_export(const uint8_t *in, uint16_t in_len,
 static int8_t h_key_import(const uint8_t *in, uint16_t in_len,
                            uint8_t *out, uint16_t *out_len)
 {
-    key_id_x target;
-    key_id_x dec_id;
-    bool std;
-    uint32_t key_len;
-    uint32_t ct_len;
+    struct otp_import_request request;
     int ret;
 
     (void)out;
     *out_len = 0;
-
-    if (in_len < 3) {
+    if (in_len < 3)
         return ACK_ERR_INVALID_ID;
-    }
 
-    target = (key_id_x)in[0];
-    dec_id = (key_id_x)in[1];
-    std = (in[2] != 0);
-
-    if (target < IDx_TMP_SM2_DEC || target > IDx_TMP_SM4) {
-        return ACK_ERR_INVALID_ID;
+    request.target = (key_id_x)in[0];
+    request.root = (key_id_x)in[1];
+    request.standard_mode = in[2];
+    request.ciphertext = (uint8_t *)in + 3;
+    request.length = request.target == IDx_TMP_SM4 ? 0x70 : 0x80;
+    request.password = NULL;
+    if (request.length > in_len - 3u) {
+        request.length = in_len - 3u;
+    } else {
+        ret = take_password(in, in_len, (uint16_t)(3u + request.length), &request.password, true);
+        if (ret != ACK_SUCCESS)
+            return ret;
     }
-    if (dec_id < IDx_OTP_SM2_DEC || dec_id > IDx_OTP_SM2_SIGN) {
-        return ACK_ERR_INVALID_ID;
-    }
-
-    key_len = (target == IDx_TMP_SM4) ? 16 : 32;
-    ct_len = 0x40 + 0x20 + key_len;
-    if (in_len != 3 + ct_len) {
-        return ACK_ERR_INVALID_ID;
-    }
-
-    ret = Invoke_ImportKey(target, dec_id, (uint8_t *)in + 3, std);
-    return map_status(ret);
+    return map_status(Invoke_ImportKey(&request));
 }
 
 /* ---------- 0x15 LOAD_PUBKEY ---------- */
@@ -337,12 +308,7 @@ static int8_t h_load_pubkey(const uint8_t *in, uint16_t in_len,
     (void)out;
     *out_len = 0;
 
-    if (in_len != 64) {
-        return ACK_ERR_INVALID_ID;
-    }
-
-    /* 可在此增加 SM2 曲线点合法性校验 */
-    ret = Invoke_LoadPublicKey((uint8_t *)in);
+    ret = Invoke_LoadPublicKeySized(in, in_len);
     return map_status(ret);
 }
 
@@ -362,12 +328,9 @@ static int8_t h_key_store(const uint8_t *in, uint16_t in_len,
     }
 
     id = (key_id_x)in[0];
-    if (id < IDx_TMP_SM2_DEC || id > IDx_TMP_SM4) {
-        return ACK_ERR_INVALID_ID;
-    }
 
     /* [id] 用会话口令；[id][口令] 用临时口令 */
-    ret = take_password(in, in_len, 1, &pwd);
+    ret = take_password(in, in_len, 1, &pwd, true);
     if (ret != ACK_SUCCESS) {
         return ret;
     }
@@ -386,24 +349,11 @@ static int8_t h_key_load(const uint8_t *in, uint16_t in_len,
 
     (void)out;
     *out_len = 0;
-
-    if (in_len < 1) {
-        return ACK_ERR_INVALID_ID;
-    }
-
-    id = (key_id_x)in[0];
-    if (id > IDx_OTP_SM4) {
-        return ACK_ERR_INVALID_ID;
-    }
-
-    /* [id] 用会话口令；[id][口令] 用临时口令 */
-    ret = take_password(in, in_len, 1, &pwd);
-    if (ret != ACK_SUCCESS) {
+    ret = take_password(in, in_len, 1, &pwd, true);
+    if (ret != ACK_SUCCESS)
         return ret;
-    }
-
-    ret = Invoke_Load_sram_otp(id, pwd);
-    return map_status(ret);
+    id = (key_id_x)in[0];
+    return map_status(Invoke_Load_sram_otp(id, pwd));
 }
 
 /* ---------- 0x18 KEY_DESTROY ---------- */
@@ -422,12 +372,9 @@ static int8_t h_key_destroy(const uint8_t *in, uint16_t in_len,
     }
 
     id = (key_id_x)in[0];
-    if (id > IDx_TMP_SM4) {          /* 驱动只支持 0~5 */
-        return ACK_ERR_INVALID_ID;
-    }
 
     /* [id] 用会话口令；[id][口令] 用临时口令 */
-    ret = take_password(in, in_len, 1, &pwd);
+    ret = take_password(in, in_len, 1, &pwd, true);
     if (ret != ACK_SUCCESS) {
         return ret;
     }
@@ -450,6 +397,7 @@ static int8_t sm4_crypt_common(const uint8_t *in, uint32_t in_len,
     sm4_mode_t mode;
     sm4_op_t op;
     uint8_t *iv = NULL;
+    uint32_t iv_len = 0;
     const char *pwd = NULL;
     uint32_t hdr = 3;
     uint32_t data_len;
@@ -468,64 +416,35 @@ static int8_t sm4_crypt_common(const uint8_t *in, uint32_t in_len,
     mode_raw = in[1];
     op = (sm4_op_t)in[2];
 
-    /* mode bit7=1 表示后面紧跟 [pwd_len][口令 12~32B]（临时口令扩展） */
+    /* mode bit7=1 表示后面紧跟 [pwd_len][口令]（临时口令扩展） */
     has_pwd = (mode_raw & 0x80) != 0;
     mode = (sm4_mode_t)(mode_raw & 0x7F);
-
-    if (id != IDx_OTP_SM4 && id != IDx_TMP_SM4) {
-        return ACK_ERR_INVALID_ID;
-    }
-    if (mode != SM4_MODE_ECB && mode != SM4_MODE_CBC) {
-        return ACK_ERR_INVALID_ID;
-    }
-    if (op != SM4_OP_ENCRYPT && op != SM4_OP_DECRYPT) {
-        return ACK_ERR_INVALID_ID;
-    }
 
     if (has_pwd) {
         if (in_len < 4) {
             return ACK_ERR_INVALID_ID;
         }
         pwd_len = in[3];
-        if (pwd_len < 12 || pwd_len > 32 || in_len < 4 + pwd_len) {
+        if (in_len < 4u + pwd_len ||
+            copy_password(in + 4, pwd_len, s_req_pwd, id == IDx_OTP_SM4) != ACK_SUCCESS) {
             return ACK_ERR_INVALID_ID;
         }
-        memcpy(s_req_pwd, in + 4, pwd_len);
-        s_req_pwd[pwd_len] = '\0';
         pwd = s_req_pwd;
         hdr = 4 + pwd_len;
     }
 
     if (mode == SM4_MODE_CBC) {
-        if (in_len < hdr + 16) {
-            return ACK_ERR_INVALID_ID;
-        }
         iv = (uint8_t *)in + hdr;
-        hdr += 16;
+        iv_len = in_len - hdr;
+        if (iv_len > 0x10)
+            iv_len = 0x10;
+        hdr += iv_len;
     }
 
     data_len = in_len - hdr;
-    if (data_len == 0 || (data_len % 16) != 0 ||
-        data_len > max_data) {
-        return ACK_ERR_INVALID_ID;
-    }
 
-    if (id == IDx_OTP_SM4) {
-        if (!has_pwd) {
-            /* 没带临时口令 → 必须已 AUTH，用会话口令 */
-            if (!s_authed) {
-                return ACK_ERR_NO_PERMISSION;
-            }
-            pwd = s_pwd;
-        }
-        ret = Invoke_Load_sram_otp(id, pwd);
-        if (ret != ACK_SUCCESS) {
-            return map_status(ret);
-        }
-    }
-
-    ret = Invoke_SM4_enc_dec_process(id, mode, op, iv,
-                                     (uint8_t *)in + hdr, out, data_len);
+    ret = Invoke_SM4_forward(id, mode, op, iv, (uint8_t *)in + hdr,
+                             out, data_len, iv_len, max_data, pwd);
     if (ret != ACK_SUCCESS) {
         return map_status(ret);
     }
@@ -556,7 +475,7 @@ static int8_t h_sm4_crypt(const uint8_t *in, uint16_t in_len,
 static int8_t h_sm2_enc(const uint8_t *in, uint16_t in_len,
                         uint8_t *out, uint16_t *out_len)
 {
-    bool std;
+    uint32_t std;
     const uint8_t *pub;
     const uint8_t *k;
     const uint8_t *pt;
@@ -564,22 +483,18 @@ static int8_t h_sm2_enc(const uint8_t *in, uint16_t in_len,
     uint32_t ct_len;
     int ret;
 
-    if (in_len < 1 + 64 + 32 + 1) {
+    if (in_len < 1 + 64 + 32) {
         return ACK_ERR_INVALID_ID;
     }
 
-    std = (in[0] != 0);
+    std = in[0];
     pub = in + 1;
     k = in + 65;
     pt = in + 97;
     pt_len = in_len - 97;
     ct_len = 0x40 + 0x20 + pt_len;
 
-    if (ct_len > CMD_MAX_DATA) {
-        return CMD_ERR_TOO_LONG;
-    }
-
-    ret = Invoke_SM2_encrypt(pub, pt, pt_len, out, ct_len, (uint8_t *)k, std);
+    ret = Invoke_SM2_encryptForward(pub, pt, pt_len, out, CMD_MAX_DATA, (uint8_t *)k, std);
     if (ret != ACK_SUCCESS) {
         return map_status(ret);
     }
@@ -593,11 +508,11 @@ static int8_t h_sm2_dec(const uint8_t *in, uint16_t in_len,
                         uint8_t *out, uint16_t *out_len)
 {
     key_id_x id;
-    bool std;
+    uint32_t std;
     uint32_t pt_len;
     uint32_t ct_len;
     uint32_t fixed_len;
-    const char *pwd;
+    const char *pwd = NULL;
     int ret;
 
     if (in_len < 4) {
@@ -605,36 +520,21 @@ static int8_t h_sm2_dec(const uint8_t *in, uint16_t in_len,
     }
 
     id = (key_id_x)in[0];
-    std = (in[1] != 0);
+    std = in[1];
     pt_len = ((uint32_t)in[2] << 8) | in[3];
 
-    if (id != IDx_OTP_SM2_DEC && id != IDx_TMP_SM2_DEC) {
-        return ACK_ERR_INVALID_ID;
-    }
-    /* ROM boot_sm2_decrypt 使用固定 352B 栈帧，明文缓冲区在 sp+288，
-     * 最多只能放 64B；pt_len > 64 会写穿栈帧导致死机，这里提前拒绝 */
-    if (pt_len == 0 || pt_len > 64) {
-        return ACK_ERR_INVALID_ID;
-    }
-
-    ct_len = 0x40 + 0x20 + pt_len;
+    ct_len = 0x60 + pt_len;
     fixed_len = 4 + ct_len;
-
-    if (id == IDx_OTP_SM2_DEC) {
-        /* 基本帧后用会话口令；尾部再加 12~32B 口令则用临时口令 */
-        ret = take_password(in, in_len, (uint16_t)fixed_len, &pwd);
-        if (ret != ACK_SUCCESS) {
+    if (in_len < fixed_len || id != IDx_OTP_SM2_DEC)
+        ct_len = in_len - 4u;
+    else {
+        ret = take_password(in, in_len, (uint16_t)fixed_len, &pwd, true);
+        if (ret != ACK_SUCCESS)
             return ret;
-        }
-        ret = Invoke_Load_sram_otp(id, pwd);
-        if (ret != ACK_SUCCESS) {
-            return map_status(ret);
-        }
-    } else if (in_len != fixed_len) {
-        return ACK_ERR_INVALID_ID;
     }
 
-    ret = Invoke_SM2_decrypt(id, in + 4, ct_len, out, pt_len, std);
+    ret = Invoke_SM2_decryptForward(id, in + 4, ct_len, out, pt_len,
+                                    std, CMD_MAX_DATA, pwd);
     if (ret != ACK_SUCCESS) {
         return map_status(ret);
     }
@@ -648,7 +548,7 @@ static int8_t h_sm2_sign(const uint8_t *in, uint16_t in_len,
                          uint8_t *out, uint16_t *out_len)
 {
     key_id_x id;
-    const char *pwd;
+    const char *pwd = NULL;
     int ret;
 
     if (in_len < 1 + 32 + 32) {
@@ -656,25 +556,11 @@ static int8_t h_sm2_sign(const uint8_t *in, uint16_t in_len,
     }
 
     id = (key_id_x)in[0];
-    if (id != IDx_OTP_SM2_SIGN && id != IDx_TMP_SM2_SIGN) {
-        return ACK_ERR_INVALID_ID;
-    }
+    ret = take_password(in, in_len, 65, &pwd, id == IDx_OTP_SM2_SIGN);
+    if (ret != ACK_SUCCESS)
+        return ret;
 
-    if (id == IDx_OTP_SM2_SIGN) {
-        /* 基本帧后用会话口令；尾部再加 12~32B 口令则用临时口令 */
-        ret = take_password(in, in_len, 65, &pwd);
-        if (ret != ACK_SUCCESS) {
-            return ret;
-        }
-        ret = Invoke_Load_sram_otp(id, pwd);
-        if (ret != ACK_SUCCESS) {
-            return map_status(ret);
-        }
-    } else if (in_len != 65) {
-        return ACK_ERR_INVALID_ID;
-    }
-
-    ret = Invoke_SM2_sign(id, in + 1, in + 33, out);
+    ret = Invoke_SM2_signForward(id, in + 1, in + 1 + 32, out, pwd);
     if (ret != ACK_SUCCESS) {
         return map_status(ret);
     }
@@ -689,11 +575,13 @@ static int8_t h_sm2_verify(const uint8_t *in, uint16_t in_len,
 {
     int ret;
 
-    if (in_len != 64 + 32 + 64) {
+    if (in_len < 64 + 32) {
         return ACK_ERR_INVALID_ID;
     }
 
-    ret = Invoke_SM2_verify(in, in + 64, in + 96, 64);
+    ret = Invoke_SM2_verify(in, in + 64, in + 96, in_len - 96u);
+    if (ret == ACK_ERR_INVALID_ID)
+        return map_status(ret);
     out[0] = (ret == ACK_SUCCESS) ? 1 : 0;
     *out_len = 1;
     return ACK_SUCCESS;       /* 验签失败由结果字节体现 */
@@ -734,6 +622,7 @@ static int sm4_kat(void)
     return (memcmp(out, exp, 16) == 0) ? 0 : -1;
 }
 
+/* Fixed verification fixture: SM2 public base point, e = 0, test k = 2. */
 static int sm2_kat(void)
 {
     uint8_t pub[64];
@@ -761,7 +650,9 @@ static int8_t h_selftest(const uint8_t *in, uint16_t in_len,
     uint32_t result = 0;
     uint32_t mask = 0xFFFF;
 
-    if (in_len >= 2) {
+    if (in_len != 0 && in_len != 2)
+        return ACK_ERR_INVALID_ID;
+    if (in_len == 2) {
         mask = ((uint32_t)in[0] << 8) | in[1];
     }
 
@@ -811,7 +702,10 @@ static int8_t h_get_uid(const uint8_t *in, uint16_t in_len,
 int8_t cmd_bulk_dispatch(const uint8_t *in, uint32_t in_len,
                          uint8_t *out, uint32_t *out_len)
 {
-    return sm4_crypt_common(in, in_len, out, out_len, CMD_BULK_MAX_DATA);
+    int8_t status = sm4_crypt_common(in, in_len, out, out_len, CMD_BULK_MAX_DATA);
+
+    clear_password(s_req_pwd);
+    return status;
 }
 
 /* ---------- 0x41 SM3_BULK（一个逻辑帧，最大 128KB） ----------
@@ -825,8 +719,61 @@ int8_t cmd_sm3_bulk_dispatch(const uint8_t *in, uint32_t in_len,
         return ACK_ERR_INVALID_ID;
     }
 
-    Invoke_SM3_cal(in, in_len, out);
+    int ret = Invoke_SM3_cal(in, in_len, out);
+    if (ret != ACK_SUCCESS)
+        return map_status(ret);
     *out_len = 32;
+    return ACK_SUCCESS;
+}
+
+/* Fixed arguments for the isolated Flash test image. The UART request supplies
+ * no arguments to the V2 functions. The reply contains their raw return bytes.
+ */
+static int8_t h_v2_sm4_parameter_test(const uint8_t *in, uint16_t in_len,
+                                      uint8_t *out, uint16_t *out_len)
+{
+    _Alignas(uint32_t) uint8_t input[16] = {0};
+    _Alignas(uint32_t) uint8_t output[16];
+    _Alignas(uint32_t) uint8_t iv[16] = {0};
+
+#ifdef NO3_SRAM_TEST
+    /* Fixed invalid arguments for the V2 ABI; the UART selects only the test. */
+    if (in_len == 1 && in[0] == 0x01) {
+        _Alignas(uint32_t) uint8_t digest[32];
+
+        out[0] = (uint8_t)Invoke_SM4_forward(IDx_TMP_SM4, SM4_MODE_CBC,
+            SM4_OP_ENCRYPT, iv, input, output, sizeof(input), sizeof(iv) - 1,
+            sizeof(output), NULL);
+        out[1] = (uint8_t)Invoke_SM3_cal(NULL, 1, digest);
+        *out_len = 2;
+        return ACK_SUCCESS;
+    }
+#endif
+
+    (void)in;
+    *out_len = 0;
+    if (in_len != 0)
+        return ACK_ERR_INVALID_ID;
+
+    out[0] = (uint8_t)Invoke_GenerateKey(IDx_TMP_SM4);
+    out[1] = (uint8_t)Invoke_SM4_enc_dec_process(IDx_TMP_SM4, SM4_MODE_CBC,
+        SM4_OP_ENCRYPT, iv, input, output, sizeof(input));
+    out[2] = (uint8_t)Invoke_SM4_enc_dec_process(IDx_TMP_SM4, SM4_MODE_CBC,
+        SM4_OP_ENCRYPT, iv, input, output, sizeof(input) - 1);
+    out[3] = (uint8_t)Invoke_SM4_enc_dec_process(IDx_TMP_SM4, SM4_MODE_CBC,
+        SM4_OP_ENCRYPT, NULL, input, output, sizeof(input));
+    out[4] = (uint8_t)Invoke_SM4_enc_dec_process(IDx_TMP_SM4, SM4_MODE_ECB,
+        SM4_OP_ENCRYPT, NULL, input, output, 0);
+    out[5] = (uint8_t)Invoke_SM4_enc_dec_process(IDx_LOAD_PUBKEY, SM4_MODE_CBC,
+        SM4_OP_ENCRYPT, iv, input, output, sizeof(input));
+
+    *out_len = 6;
+#ifdef NO3_SRAM_TEST
+    _Alignas(uint32_t) uint8_t digest[32] = {0};
+    _Alignas(uint32_t) uint8_t signature[64];
+    out[6] = (uint8_t)Invoke_SM2_sign(IDx_TMP_SM2_SIGN, digest, NULL, signature);
+    *out_len = 7;
+#endif
     return ACK_SUCCESS;
 }
 
@@ -864,6 +811,7 @@ static const struct {
     { CMD_SM2_VERIFY,     h_sm2_verify     },
     { CMD_SELFTEST,       h_selftest       },
     { CMD_GET_UID,        h_get_uid        },
+    { 0x7E, h_v2_sm4_parameter_test },
 };
 
 int8_t cmd_dispatch(uint8_t cmd,
@@ -875,6 +823,7 @@ int8_t cmd_dispatch(uint8_t cmd,
             int8_t status;
             /* PA05 由 Invoke_* 接口内部拉高，这里只负责分发 */
             status = s_cmd_table[i].fn(in, in_len, out, out_len);
+            clear_password(s_req_pwd);
             return status;
         }
     }

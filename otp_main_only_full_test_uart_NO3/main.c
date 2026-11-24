@@ -25,7 +25,6 @@
 #include "ls_hal_otbn_ecc384.h"
 #include "boot.h"
 #include "ls_otbn_ecc.h"
-#include "ls_hal_iwdgv2.h"
 #include "ls_hal_trng.h"
 #include "platform.h"
 #include "reg_sec_pmu_rg.h"
@@ -418,9 +417,11 @@ void debug_verify_irq_number(void) {
  4.用正确密码校验
  5.用错误密码校验，返回权限不足错误码
  */
+static const char sample_password[] = "Abcd1234Efghijkm";
+
 int Varify_Set_password_or_check()
 {
-	const char *ok_pwd    = "Abcd1234Efghijkm";   // 12字节，满足 12~32
+	const char *ok_pwd = sample_password;   // 12字节，满足 12~32
 	const char *wrong_pwd = "Wrong1234Abc";
 	int ret;
 
@@ -464,7 +465,7 @@ int Varify_Set_password_or_check()
 
 int Verify_Key_Lifecycle_Flow(void)
 {
-	const char *ok_pwd    = "Abcd1234Efghijkm";
+	const char *ok_pwd = sample_password;
 	const char *wrong_pwd = "Wrong1234Abc";
 	int ret;
 
@@ -524,7 +525,7 @@ int Verify_Key_Lifecycle_Flow(void)
 
 
 	/* 先销毁 TMP key（不需要密码） */
-	ret = Invoke_DestroyKey(tmp_id, ok_pwd);   // 参数会被忽略（TMP 分支）
+	ret = Invoke_DestroyKey(tmp_id, ok_pwd);
 	if (ret != 0) {
 		LOG_I("DestroyKey(tmp) failed = %d", ret);
 		while (1);
@@ -550,7 +551,7 @@ int Verify_Key_Lifecycle_Flow(void)
 
 int Verify_All_Key_Slots_Flow(void)
 {
-	const char *ok_pwd = "Abcd1234Efghijkm";
+	const char *ok_pwd = sample_password;
 	int ret;
 
 	key_id_x tmp_ids[3] = {IDx_TMP_SM2_DEC, IDx_TMP_SM2_SIGN, IDx_TMP_SM4};
@@ -657,7 +658,7 @@ int Verify_Driver_Integrity_Loopback(void)
 	return 0;
 }
 #else
-int Verify_Driver_Integrity_Loopback(void)
+int Verify_Driver_Integrity_Loopback(const char *password)
 {
 	int ret;
 	uint8_t pubkey_ref[64] = {0};   // 参考公钥 (来自 ID 3)
@@ -681,7 +682,10 @@ int Verify_Driver_Integrity_Loopback(void)
 	if (ret != 0) { LOG_I("Get ID3 PubKey fail: %d", ret); while(1); }
 
 	//  导出 ID 3：用 ID 6 的公钥加密 ID 3 的私钥
-	ret = Invoke_ExportKey(3, ciphertext, 1);
+	ret = Invoke_ExportKey(&(struct otp_export_request){
+		.id = 3, .ciphertext = ciphertext, .capacity = sizeof(ciphertext),
+		.standard_mode = true,
+	});
 	if (ret != 0) {
 		LOG_I("Invoke_ExportKey ID3 failed = %d", ret);
 		while (1);
@@ -689,7 +693,10 @@ int Verify_Driver_Integrity_Loopback(void)
 
 	// 解密导入：使用 ID 0 的私钥解密刚才的包，存入 ID 4
 	// decryption_id=0, target_id=4，符合驱动 ImportKey 逻辑
-	ret = Invoke_ImportKey(4, 0, ciphertext, 1);
+	ret = Invoke_ImportKey(&(struct otp_import_request){
+		.target = 4, .root = 0, .ciphertext = ciphertext, .length = sizeof(ciphertext),
+		.standard_mode = true, .password = password,
+	});
 	if (ret != 0) {
 		LOG_I("Invoke_ImportKey failed = %d", ret);
 		while (1);
@@ -751,7 +758,7 @@ int Verify_Crypto_Full_Path(void)
 	if (ret != 0) { LOG_E("SM2_Enc Fail: %d\n", ret); while(1); }
 
 	// 解密：使用 ID 0 私钥解密
-	ret = Invoke_SM2_decrypt(0, cipher_buf, 128, recover_buf, 16, 1);
+	ret = Invoke_SM2_decrypt(0, cipher_buf, 96 + sizeof(test_plain), recover_buf, sizeof(test_plain), 1);
 	if (ret != 0) { LOG_E("SM2_Dec Fail: %d\n", ret); while(1); }
 
 	// 验证数据
@@ -762,20 +769,22 @@ int Verify_Crypto_Full_Path(void)
 		}
 	}
 
-	// 签名：使用 ID 1 私钥对 test_plain 进行签名
-	ret = Invoke_SM2_sign(1, test_plain, rnd_k, signature);
+	uint8_t digest[32];
+
+	Invoke_SM3_cal(test_plain, sizeof(test_plain), digest);
+	ret = Invoke_SM2_sign(1, digest, rnd_k, signature);
 	if (ret != 0) { LOG_E("SM2_Sign Fail: %d\n", ret); while(1); }
 
 	// 验签：使用 ID 0 的公钥验签
 	// 获取 ID 1 的公钥用于
 	ret = Invoke_GetPubKey(1, pubkey_otp1);
 	if (ret != 0) { LOG_E("GetPubKey Fail: %d\n", ret); while(1); }
-	ret = Invoke_SM2_verify(pubkey_otp1, test_plain, signature, 64);
+	ret = Invoke_SM2_verify(pubkey_otp1, digest, signature, 64);
 	if (ret != 0) { LOG_E("SM2_Verify Fail: %d\n", ret); while(1); }
 
 	/*模拟错误签名验签*/
 	signature[0] ^= 0xFF;
-	ret = Invoke_SM2_verify(pubkey_otp1,test_plain,signature,sizeof(signature));
+	ret = Invoke_SM2_verify(pubkey_otp1,digest,signature,sizeof(signature));
 
 	if(ret!=-1) {
 		LOG_E("Failed! correct signature");
@@ -865,24 +874,8 @@ void Verify_SM3_Standard_Vector(void)
 }
 // --- Security_TRNG_SelfTest(Security_TRNG_SelfTest_ADDR) ---
 typedef int (*trng_selftest_ptr_t)(void);
-int Security_TRNG_SelfTest_wrapper(void)
-{
-	int ret = ((trng_selftest_ptr_t)Security_TRNG_SelfTest_ADDR)();
-	cpu_intr_sec_clr();
-	return ret;
-}
+/* OTP self-test wrappers are in asm_swint.c / swint_gate.S. */
 
-NOINLINE int ASM_Security_TRNG_SelfTest(void)
-{
-	SWINT_FUNC_CALL_INLINE_ASM_ADDR(Security_TRNG_SelfTest_wrapper, 0x40022028, 1);
-}
-
-int Invoke_Security_TRNG_SelfTest(void)
-{
-	return ASM_Security_TRNG_SelfTest();
-}
-
-/* 等日志最后一行真正发完，避免 cmd_uart_init() 改 UART 配置时复位 FIFO 截断日志 */
 static void uart_wait_tx_idle(void)
 {
 	for (volatile uint32_t i = 0; i < 1000000; i++)
@@ -900,21 +893,6 @@ int main()
 	LOG_INIT();
 	LOG_I("enter_main");
 
-	/* ---- 临时诊断：打印 OTP 0x280~0x2FF，确认 OTP 是否已被烧写 ----
-	 * 0x280~0x2A0 口令哈希+标志
-	 * 0x2A1~0x2C5 槽0 密钥+哈希+标志 / 0x2C6~0x2EA 槽1
-	 * 0x2EB~0x2FF 槽2 */
-	{
-		uint8_t otp_dump[0x80];
-		if (Invoke_HAL_OTP_Read(0x280, otp_dump, sizeof(otp_dump)) == 0) {
-			LOG_I("==== OTP dump 0x280-0x2FF ====");
-			for (int i = 0; i < (int)sizeof(otp_dump); i += 16) {
-				LOG_HEX(otp_dump + i, 16);
-			}
-		} else {
-			LOG_E("OTP dump read failed");
-		}
-	}
 	io_cfg_output(PC07);//fpga pin
 	io_clr_pin(PC07);//fpga pin
 	io_cfg_output(PA12);//fpga pin
@@ -930,26 +908,6 @@ int main()
 	io_cfg_output(PA05);
 	io_clr_pin(PA05);
 
-	/*后让看门狗不复位*/
-	uint32_t before = READ_REG(*(volatile uint32_t *)0x400A7C00);//0x400A7C00:wdg clk
-	WRITE_REG(*(volatile uint32_t *)0x400A7C00, 0x2000);
-	uint32_t after = READ_REG(*(volatile uint32_t *)0x400A7C00);
-	if (before == after) {
-	// 如果值没变，说明在用户模式下没有写权限！
-		LOG_E("Write 0x400A7C00 Failed: Unprivileged Access\n");
-	} else {
-		LOG_I("Write 0x400A7C00 Success!\n");
-	}
-	before = READ_REG(*(volatile uint32_t *)0x400A7C10);//0x400A7C10:wdg reset
-	WRITE_REG(*(volatile uint32_t *)0x400A7C10, 0x2000);
-	after = READ_REG(*(volatile uint32_t *)0x400A7C10);
-	if (before == after) {
-	// 如果值没变，说明在用户模式下没有写权限！
-		LOG_E("Write 0x400A7C10 Failed: Unprivileged Access\n");
-	} else {
-		LOG_I("Write 0x400A7C10 Success!\n");
-	}
-
 #if RUN_LEGACY_TESTS
 	int value;
 	value =Varify_Set_password_or_check();
@@ -964,7 +922,7 @@ int main()
 	if (value!=0) {
 		LOG_E("Verify_All_Key_Slots_Flow failed = %d", value);
 	}
-	value =Verify_Driver_Integrity_Loopback();
+	value =Verify_Driver_Integrity_Loopback(sample_password);
 	if (value!=0) {
 		LOG_E("Verify_Driver_Integrity_Loopback failed = %d", value);
 	}

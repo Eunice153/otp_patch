@@ -1,5 +1,7 @@
 # NO3 串口测试命令
 
+下文保留 Git 原版协议示例。当前逐次口令版本的 `GET_INFO` 响应 DATA 第 3 字节 bit 1 为 1，`AUTH` 只校验本次口令，`KEY_IMPORT` 要在密文后附带 12–32 字节口令。具体格式见 [当前密钥导入协议](../otp_main_only_full_test_uart_NO3/README.md#密钥导入协议)。
+
 参考：
 
 - `../file/otp/otp_要求/串口命令接口清单.md`

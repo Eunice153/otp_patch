@@ -1,20 +1,29 @@
 # otp_patch prj
 
 1.git clone project with name otp_patch
-cd ls_sdk
-git clone http://github.com/Eunice/otp_patch.git otp_patch
 
 2.build
-# otp_sample
-otp_patch/otp_main_only$ scons ic=qsh
+
+进入仓库根目录。将 `SDK_ROOT` 设为 LS SDK 根目录，玄铁 GCC 3.0.1 加入 `PATH`。
+
+```sh
+export OTP_PATCH_ROOT="$(git rev-parse --show-toplevel)"
+export OTP_BUILD_DIR="$OTP_PATCH_ROOT/../otp-build"
+
 # otp driver
-# 生成 otp_patch.elf文件
-otp_patch/otp_patch_driver$ riscv64-unknown-elf-gcc -o otp_patch.elf  -std=c11 -mabi=ilp32f -march=rv32imafc_zifencei_xtheade -mshorten-memrefs -mstrict-align -msave-restore -malign-data=natural -g -ffunction-sections -fdata-sections -fstrict-volatile-bitfields -fno-common -Wall -Os -nostdlib -T otp_patch.ld -T rom_sym.ld -DQSH -DGLOBAL_OUTPUT_LVL=0 -DNDEBUG -I. -I/home/eunice/zephyr_workspace/ls_sdk/bootloader/boot_ram/qsh -I/home/eunice/zephyr_workspace/ls_sdk/hal_driver/inc -I/home/eunice/zephyr_workspace/ls_sdk/hal_driver/api -I/home/eunice/zephyr_workspace/ls_sdk/hal_driver/api/otbn -I/home/eunice/zephyr_workspace/ls_sdk/module/common -I/home/eunice/zephyr_workspace/ls_sdk/module/crc -I/home/eunice/zephyr_workspace/ls_sdk/module/debug -I/home/eunice/zephyr_workspace/ls_sdk/module/debug/mini-printf -I/home/eunice/zephyr_workspace/ls_sdk/module/debug/RTT -I/home/eunice/zephyr_workspace/ls_sdk/module/debug/semihosting/riscv -I/home/eunice/zephyr_workspace/ls_sdk/module/static_buffer -I/home/eunice/zephyr_workspace/ls_sdk/module/micro-ecc -I/home/eunice/zephyr_workspace/ls_sdk/soc -I/home/eunice/zephyr_workspace/ls_sdk/soc/rv32 -I/home/eunice/zephyr_workspace/ls_sdk/soc/rv32/qsh -I/home/eunice/zephyr_workspace/ls_sdk/soc/rv32/qsh/include otp_patch.c
-# 生成otp_patch.asm
-otp_patch/otp_patch_driver$ riscv64-unknown-elf-objdump -d -x -z otp_patch.elf >otp_patch.asm
-# 生成 otp_patch.bin
-otp_patch/otp_patch_driver$ riscv64-unknown-elf-objcopy -O binary otp_patch.elf otp_patch.bin
+python3 "$OTP_PATCH_ROOT/otp_patch_driver/build_otp_patch.py" \
+  --sdk "$SDK_ROOT" --output "$OTP_BUILD_DIR"
+
+# Flash 模拟 OTP
+python3 -m venv "$OTP_BUILD_DIR/venv"
+"$OTP_BUILD_DIR/venv/bin/python" -m pip install SCons==4.8.1
+python3 "$OTP_PATCH_ROOT/tools/build_flash_boot_mock_otp.py" \
+  --sdk "$SDK_ROOT" --scons-python "$OTP_BUILD_DIR/venv/bin/python" \
+  --otp-fixture both --output "$OTP_BUILD_DIR"
+```
 
 3.usage
-(1) 板上配置好与应用入口地址匹配的 OTP 补丁后，将 otp_sample 应用烧录到 Flash 运行。
-(2) 板上已有匹配的 OTP 补丁时，只需更新 Flash 中的应用。
+
+(1) 实体 OTP。按 `formal/size.json` 配置镜像，将 `formal/v2-sram.bin` 放入 OTP 补丁区，应用写入 Flash 后启动。板上已有匹配的 OTP 补丁时，只需更新 Flash 应用。
+
+(2) 模拟 OTP。将 `flash/no3-flash-test.bin`（空白）或 `flash-seeded/no3-flash-test.bin`（预置）写入 Flash 后复位。串口操作见 [NO3 README](otp_main_only_full_test_uart_NO3/README.md)。

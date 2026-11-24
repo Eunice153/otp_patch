@@ -51,7 +51,7 @@ extern struct mpp_mpie{
     uint8_t mpie;
 }goto_next_mstatus;
 // extern uint8_t *key_data_table[];
-extern uint8_t * const key_data_table[];
+
 // extern void copy_reverse(uint8_t *dest, const uint8_t *src, uint32_t len);
 // extern void arr_reverse(uint8_t *arr, uint32_t len);
 extern const uint8_t SM2_G[];
@@ -66,7 +66,7 @@ extern const uint8_t SM2_G[];
 // } sm3_ctx_t;
 /*第二版start*/
 void otp_patch_init(void);
-void SM3_cal(const uint8_t *data, uint32_t len, uint8_t *out_hash);
+int SM3_cal(const uint8_t *data, uint32_t len, uint8_t *out_hash);
 int trng_derive_key(uint8_t *derived_key, size_t key_len);
 int GenerateKey(key_id_x id);
 int Set_password(const char *input_password_str);
@@ -75,10 +75,10 @@ int StoreKey(key_id_x id, const char *input_password_str);
 int Load_sram_otp(key_id_x id, const char *input_password_str);
 int DestroyKey(key_id_x id, const char *input_password_str);
 int GetPubKey(key_id_x id, uint8_t *pubkey);
-int LoadPublicKey(uint8_t *pubkey);
+int LoadPublicKey(uint8_t *pubkey, size_t pubkey_len);
 // int ExportKey(key_id_x id, uint32_t input_password, uint8_t *ciphertext,bool standard_mode);
-int ExportKey(key_id_x id, uint8_t *ciphertext,bool standard_mode);
-int ImportKey(key_id_x target_id,key_id_x decryption_id, uint8_t *ciphertext, bool standard_mode);
+int ExportKey(key_id_x id, uint8_t *ciphertext,bool standard_mode, size_t capacity, const char *password);
+int ImportKey(key_id_x target_id,key_id_x decryption_id, uint8_t *ciphertext, bool standard_mode, size_t ciphertext_len, const char *password);
 int SM2_encrypt(const uint8_t *public_key,const uint8_t *plaintext, size_t pt_len,
 		uint8_t *ciphertext,size_t ct_len,uint8_t *random_num,bool standard_mode);
 int SM2_decrypt(key_id_x id, const uint8_t *ciphertext, size_t ct_len,
@@ -89,7 +89,7 @@ void SM3_init();
 void SM3_update(const uint8_t *data, size_t data_len);
 void SM3_final(uint8_t *digest);
 int SM4_enc_dec_process(key_id_x id, sm4_mode_t mode, sm4_op_t op,
-                        uint8_t *iv, uint8_t *input, uint8_t *output, uint32_t length);
+                        uint8_t *iv, uint8_t *input, uint8_t *output, uint32_t length, uint32_t iv_len);
 
 /*第二版end*/
 

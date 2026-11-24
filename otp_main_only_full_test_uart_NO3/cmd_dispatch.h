@@ -28,6 +28,7 @@ void crypto_busy_exit(void);
 #define CMD_AUTH            0x02
 #define CMD_LOGOUT          0x03
 #define CMD_GET_INFO        0x04
+#define NO3_FEATURE_IMPORT_PASSWORD   (1u << 1)
 #define CMD_SET_PASSWORD    0x05
 #define CMD_CHECK_PASSWORD  0x06
 
@@ -42,8 +43,6 @@ void crypto_busy_exit(void);
 #define CMD_KEY_DESTROY     0x18
 
 #define CMD_SM4_CRYPT       0x20
-#define CMD_SM4_GCM_ENC     0x21
-#define CMD_SM4_GCM_DEC     0x22
 #define CMD_SM2_ENC         0x23
 #define CMD_SM2_DEC         0x24
 #define CMD_SM2_SIGN        0x30

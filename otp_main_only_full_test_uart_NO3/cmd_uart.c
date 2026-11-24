@@ -20,10 +20,9 @@ enum {
     ST_BULK_LEN0, ST_BULK_LEN1, ST_BULK_LEN2, ST_BULK_LEN3, ST_BULK_DATA
 };
 
-/* 半帧无新字节时的轮询次数上限（软件超时兜底）。
- * 1 次轮询约为几个 CPU 周期，200000 次约几 ms ~ 几十 ms，
- * 远大于 115200 下字节间隔（约 87 us），不会误伤正常帧。 */
-#define CMD_FRAME_GAP_CNT   200000u
+/* 普通半帧无后续字节时，限制 UART 状态寄存器的空轮询次数。
+ * UART 寄存器访问耗时随板上时钟变化，实际恢复时间以板测为准。 */
+#define CMD_FRAME_GAP_CNT   0x4E20
 /* 大帧连续传输时，USB 转串口会有较长间隔；大数据帧用更宽的
  * 软件超时，硬件 RTO 在大数据状态下不复位状态机。 */
 #define CMD_BULK_GAP_CNT    50000000u
