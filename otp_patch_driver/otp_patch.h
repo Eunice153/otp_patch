@@ -38,7 +38,9 @@ typedef enum {
 
 typedef enum {
     SM4_MODE_ECB = 0,
-    SM4_MODE_CBC = 1
+    SM4_MODE_CBC = 1,
+    /* GCM 使用共享缓冲区传入 IV、标签和 AAD。 */
+    SM4_MODE_GCM = 2,
 } sm4_mode_t;
 
 typedef enum {
@@ -67,7 +69,6 @@ extern const uint8_t SM2_G[];
 /*第二版start*/
 void otp_patch_init(void);
 int SM3_cal(const uint8_t *data, uint32_t len, uint8_t *out_hash);
-int trng_derive_key(uint8_t *derived_key, size_t key_len);
 int GenerateKey(key_id_x id);
 int Set_password(const char *input_password_str);
 int Check_password(const char *input_password_str);//可以不用对外暴露
@@ -80,10 +81,11 @@ int LoadPublicKey(uint8_t *pubkey, size_t pubkey_len);
 int ExportKey(key_id_x id, uint8_t *ciphertext,bool standard_mode, size_t capacity, const char *password);
 int ImportKey(key_id_x target_id,key_id_x decryption_id, uint8_t *ciphertext, bool standard_mode, size_t ciphertext_len, const char *password);
 int SM2_encrypt(const uint8_t *public_key,const uint8_t *plaintext, size_t pt_len,
-		uint8_t *ciphertext,size_t ct_len,uint8_t *random_num,bool standard_mode);
+		uint8_t *ciphertext,size_t ct_len,bool standard_mode);
 int SM2_decrypt(key_id_x id, const uint8_t *ciphertext, size_t ct_len,
             uint8_t *plaintext, size_t pt_len, bool standard_mode);
-int SM2_sign(key_id_x id, const uint8_t *message_digest, const uint8_t *k, uint8_t *signature);
+/* 使用槽内私钥和设备生成的随机数，返回 64 字节签名。 */
+int SM2_sign(key_id_x id, const uint8_t *message_digest, uint8_t *signature);
 int SM2_verify(const uint8_t *public_key, const uint8_t *message_digest, const uint8_t *signature, size_t sig_len);
 void SM3_init();
 void SM3_update(const uint8_t *data, size_t data_len);
@@ -106,19 +108,17 @@ int SM4_enc_dec_process(key_id_x id, sm4_mode_t mode, sm4_op_t op,
 // int ExportKey(key_id_x id, uint32_t input_password, uint8_t *ciphertext,bool standard_mode);
 // int ImportKey(key_id_x target_id, uint32_t input_password, uint8_t *ciphertext, bool standard_mode);
 
-// int sm2_encrypt(const uint8_t *public_key,const uint8_t *plaintext, size_t pt_len,uint8_t *ciphertext,size_t ct_len,uint8_t *random_num,bool standard_mode);
+// int sm2_encrypt(const uint8_t *public_key,const uint8_t *plaintext, size_t pt_len,uint8_t *ciphertext,size_t ct_len,bool standard_mode);
 // //
 // int SM2_DEC(key_id_x id, const uint8_t *ciphertext, size_t ct_len,uint8_t *plaintext, size_t pt_len, bool standard_mode);
 // //
-// int SM2_SIGN(key_id_x id, const uint8_t *message_digest, const uint8_t *k, uint8_t *signature);
 // int SM2_VERIFY(key_id_x id, const uint8_t *message_digest, const uint8_t *signature, size_t sig_len);
 // int sm3_init(sm3_ctx_t *ctx);
 // int sm3_update(sm3_ctx_t *ctx, const uint8_t *data, size_t data_len);
 // int sm3_final(sm3_ctx_t *ctx, uint8_t *digest);
 // int SM4_CBC_Encrypt_Process(key_id_x id, uint8_t *iv, uint8_t *plaintext, uint8_t *ciphertext, uint32_t length);
 // int SM4_CBC_Decrypt_Process(key_id_x id, uint8_t *iv, uint8_t *ciphertext, uint8_t *plaintext, uint32_t length);
-// int trng_derive_key(uint8_t *derived_key, size_t key_len);
-// int SM4_ENC_DEC_Process(key_id_x id, sm4_mode_t mode, sm4_op_t op,uint8_t *iv, uint8_t *input, uint8_t *output, uint32_t length);
+// // int SM4_ENC_DEC_Process(key_id_x id, sm4_mode_t mode, sm4_op_t op,uint8_t *iv, uint8_t *input, uint8_t *output, uint32_t length);
 // //
 // int memcopy_patch(key_id_x id, const uint8_t *src, uint32_t len);
 // void* patch_get_key_ptr(key_id_x id);
@@ -153,10 +153,8 @@ int SM4_enc_dec_process(key_id_x id, sm4_mode_t mode, sm4_op_t op,
 //  * @param digest 输出摘要值（32 字节）
 //  */
 // int sm3_final(sm3_ctx_t *ctx, uint8_t *digest);
-bool boot_sm2_encrypt(uint8_t *plaintext, uint8_t *ciphertext, uint32_t klen, uint8_t *random_num, uint8_t *public_key, bool standard_mode);
-// int sm2_encrypt(const uint8_t *public_key,const uint8_t *plaintext, size_t pt_len,uint8_t *ciphertext,size_t ct_len,uint8_t *random_num,bool standard_mode);
+// int sm2_encrypt(const uint8_t *public_key,const uint8_t *plaintext, size_t pt_len,uint8_t *ciphertext,size_t ct_len,bool standard_mode);
 // int sm2_decrypt(key_id_t key_id,const uint8_t *ciphertext,size_t ct_len,uint8_t *plaintext, size_t pt_len, bool standard_mode);
-bool boot_sm2_sign(uint8_t *private_key, uint8_t *msg, uint8_t *random_num, uint8_t *sign);
 // int sm2_sign(uint8_t *private_key, const uint8_t *message_digest, const uint8_t *k, uint8_t *signature);
 // int sm2_verify_digest(const uint8_t *public_key,const uint8_t *message_digest,const uint8_t *signature,size_t sig_len);
 // bool boot_ecc_verify(enum BOOT_ECC_CURVE_TYPE curve, uint8_t *pubkey_x, uint8_t *pubkey_y, uint8_t *msg, uint8_t *sign);

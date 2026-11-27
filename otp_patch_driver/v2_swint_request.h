@@ -2,11 +2,16 @@
 #define V2_SWINT_REQUEST_H
 /* NO3 to V2 request ABI. Keep operation numbers and wire offsets stable. */
 #define V2_OPERATION_COUNT 0x13
+/* 每次软件中断传入固定的请求字数组。 */
 #define V2_REQUEST_WORDS 0xA
 #define V2_REQUEST_BYTES 0x28
 #define V2_REQUEST_ALIGNMENT 0x4
+/* V2 只接受低 1 MiB 共享 SRAM 中的调用参数和数据缓冲区。 */
 #define V2_SHARED_BASE 0x10000000
 #define V2_SHARED_BYTES 0x100000
+#define V2_SM4_GCM_IV_BYTES 12
+#define V2_SM4_GCM_TAG_BYTES 16
+#define V2_SM4_GCM_HEADER_BYTES (V2_SM4_GCM_IV_BYTES + V2_SM4_GCM_TAG_BYTES)
 
 #ifndef __ASSEMBLER__
 #include <stdint.h>
@@ -94,10 +99,9 @@ enum {
 	V2_SM2_ENCRYPT_LENGTH = 0x2,
 	V2_SM2_ENCRYPT_CIPHERTEXT = 0x3,
 	V2_SM2_ENCRYPT_CAPACITY = 0x4,
-	V2_SM2_ENCRYPT_NONCE = 0x5,
-	V2_SM2_ENCRYPT_MODE = 0x6,
-	V2_SM2_ENCRYPT_PUBLIC_KEY_LENGTH = 0x7,
-	V2_SM2_ENCRYPT_NONCE_LENGTH = 0x8,
+	/* V2 在安全侧生成 k，共享请求只传密文格式和公钥长度。 */
+	V2_SM2_ENCRYPT_MODE = 0x5,
+	V2_SM2_ENCRYPT_PUBLIC_KEY_LENGTH = 0x6,
 };
 
 enum {
@@ -111,14 +115,14 @@ enum {
 	V2_SM2_DECRYPT_PASSWORD = 0x7,
 };
 
+/* Sign requests pass the output address directly after the digest address. */
 enum {
 	V2_SM2_SIGN_SLOT = 0x0,
 	V2_SM2_SIGN_DIGEST = 0x1,
-	V2_SM2_SIGN_NONCE = 0x2,
-	V2_SM2_SIGN_SIGNATURE = 0x3,
-	V2_SM2_SIGN_DIGEST_LENGTH = 0x4,
-	V2_SM2_SIGN_CAPACITY = 0x5,
-	V2_SM2_SIGN_PASSWORD = 0x6,
+	V2_SM2_SIGN_SIGNATURE = 0x2,
+	V2_SM2_SIGN_DIGEST_LENGTH = 0x3,
+	V2_SM2_SIGN_CAPACITY = 0x4,
+	V2_SM2_SIGN_PASSWORD = 0x5,
 };
 
 enum {
@@ -141,8 +145,9 @@ enum {
 	V2_SM4_SLOT = 0x0,
 	V2_SM4_MODE = 0x1,
 	V2_SM4_DIRECTION = 0x2,
-	V2_SM4_IV = 0x3,
-	V2_SM4_INPUT = 0x4,
+	/* GCM uses one shared buffer: IV || tag || AAD || data. */
+	V2_SM4_IV = 0x3, /* GCM metadata, with tag written on encryption. */
+	V2_SM4_INPUT = 0x4, /* GCM: same as OUTPUT, immediately after metadata. */
 	V2_SM4_OUTPUT = 0x5,
 	V2_SM4_LENGTH = 0x6,
 	V2_SM4_IV_LENGTH = 0x7,

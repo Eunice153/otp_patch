@@ -34,6 +34,7 @@ SECTIONS
     } > RAM
     end = .;
     __heap_start__ = .;
+    /* 在用户 SRAM 顶部预留 32 KiB 栈，堆止于栈底。 */
     __StackTop = ORIGIN(RAM) + LENGTH(RAM);
     __StackLimit = __StackTop - 0x8000;
     __heap_end__ = __StackLimit;

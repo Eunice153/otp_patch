@@ -42,27 +42,48 @@ static uint8_t  s_bulk_out[CMD_BULK_MAX_DATA];
 static uint32_t s_bulk_need;
 static uint32_t s_bulk_len;
 
+/**
+ * @brief 判断接收状态机正在解析大帧长度还是正在接收大帧数据。
+ * @return 处于任一大帧状态时返回非零，否则返回 0。
+ */
 static inline int bulk_state(void)
 {
     return s_state >= ST_BULK_LEN0;
 }
 
+/**
+ * @brief 读取 UART1 接收 FIFO 的状态。
+ * @return FIFO 中有数据时返回非零，否则返回 0。
+ */
 static inline int uart_rx_ready(void)
 {
     return REG_FIELD_RD(CMD_UART_PORT->SR, UART_SR_RFNE) != 0;
 }
 
+/**
+ * @brief 从 UART1 接收 FIFO 取一个字节。
+ * @return 接收寄存器低 8 位。调用前应确认 FIFO 有数据。
+ */
 static inline uint8_t uart_rx_byte(void)
 {
     return (uint8_t)(CMD_UART_PORT->RBR & 0xFF);
 }
 
+/**
+ * @brief 等待 UART1 发送 FIFO 有空间，再写入一个字节。
+ * @param b 待发送字节。
+ */
 static inline void uart_tx_byte(uint8_t b)
 {
     while (!REG_FIELD_RD(CMD_UART_PORT->SR, UART_SR_TFNF)) { }
     CMD_UART_PORT->TBR = b;
 }
 
+/**
+ * @brief 按顺序逐字节发送一段缓冲区。
+ * @param p 待发送数据。
+ * @param n 要发送的字节数。
+ */
 static void uart_tx_buf(const uint8_t *p, uint32_t n)
 {
     while (n--) {
@@ -70,6 +91,9 @@ static void uart_tx_buf(const uint8_t *p, uint32_t n)
     }
 }
 
+/**
+ * @brief 等待启动日志发完，将 UART1 配成 115200 8N1 轮询模式，并初始化帧状态。
+ */
 void cmd_uart_init(void)
 {
     /* 日志和命令共用 UART1：等日志发送完再重新配置，
@@ -102,6 +126,13 @@ void cmd_uart_init(void)
     s_bulk_len  = 0;
 }
 
+/**
+ * @brief 发送短帧应答，长度以两个大端字节编码。
+ * @param cmd 原请求的命令号。
+ * @param status 单字节应答状态。
+ * @param data 应答数据，len 为零时可传 NULL。
+ * @param len 应答数据的字节数。
+ */
 static void send_frame(uint8_t cmd, int8_t status,
                        const uint8_t *data, uint16_t len)
 {
@@ -115,6 +146,13 @@ static void send_frame(uint8_t cmd, int8_t status,
     }
 }
 
+/**
+ * @brief 发送大帧应答，长度以四个大端字节编码。
+ * @param cmd 原请求的命令号。
+ * @param status 单字节应答状态。
+ * @param data 应答数据，len 为零时可传 NULL。
+ * @param len 应答数据的字节数。
+ */
 static void send_bulk_frame(uint8_t cmd, int8_t status,
                             const uint8_t *data, uint32_t len)
 {
@@ -130,13 +168,46 @@ static void send_bulk_frame(uint8_t cmd, int8_t status,
     }
 }
 
+/**
+ * @brief 通过 volatile 逐字节清零缓冲区。
+ * @param data 待擦除的数据起始地址。
+ * @param length 清零的字节数。
+ */
+static void clear_frame_bytes(volatile uint8_t *data, uint32_t length)
+{
+    for (uint32_t i = 0; i < length; i++)
+        data[i] = 0;
+}
+
+/**
+ * @brief 清除已接收的 SM4 大帧口令，半帧最多清除实际收到的口令字节。
+ */
+static void clear_bulk_password(void)
+{
+    uint32_t password_len;
+
+    if (s_cmd != CMD_SM4_BULK || s_bulk_len <= 4 || !(s_bulk_in[1] & 0x80))
+        return;
+    password_len = s_bulk_in[3];
+    if (password_len > s_bulk_len - 4)
+        password_len = s_bulk_len - 4;
+    clear_frame_bytes(s_bulk_in + 4, password_len);
+}
+
+/**
+ * @brief 分发完整短帧，擦除请求数据后发出应答。
+ */
 static void handle_frame(void)
 {
     uint16_t out_len = 0;
     int8_t status = cmd_dispatch(s_cmd, s_buf, s_len, s_out, &out_len);
+    clear_frame_bytes(s_buf, s_len);
     send_frame(s_cmd, status, s_out, out_len);
 }
 
+/**
+ * @brief 分发完整 SM4 或 SM3 大帧，清除暂存口令并发送大帧应答。
+ */
 static void handle_bulk_frame(void)
 {
     uint32_t out_len = 0;
@@ -149,9 +220,14 @@ static void handle_bulk_frame(void)
         status = cmd_sm3_bulk_dispatch(s_bulk_in, s_bulk_need,
                                        s_bulk_out, &out_len);
     }
+    clear_bulk_password();
     send_bulk_frame(s_cmd, status, s_bulk_out, out_len);
 }
 
+/**
+ * @brief 轮询 UART 接收数据并推进短帧、大帧状态机。
+ * @note 完整帧才分发。超时的半帧被丢弃，并按已接收长度清理缓冲区或口令。
+ */
 void cmd_uart_poll(void)
 {
     /* 接收超时：普通半帧丢弃；大数据帧正在接收时不能因为字节
@@ -159,6 +235,7 @@ void cmd_uart_poll(void)
     if (REG_FIELD_RD(CMD_UART_PORT->RIF, UART_RTO)) {
         CMD_UART_PORT->ICR = UART_IT_RTO;
         if (s_state != ST_SOF && !bulk_state()) {
+            clear_frame_bytes(s_buf, s_len);
             s_state = ST_SOF;
             s_len   = 0;
         }
@@ -170,6 +247,10 @@ void cmd_uart_poll(void)
         if (s_state != ST_SOF) {
             uint32_t limit = bulk_state() ? CMD_BULK_GAP_CNT : CMD_FRAME_GAP_CNT;
             if (++s_idle_cnt > limit) {
+                if (s_state == ST_BULK_DATA)
+                    clear_bulk_password();
+                else if (!bulk_state())
+                    clear_frame_bytes(s_buf, s_len);
                 s_state     = ST_SOF;
                 s_len       = 0;
                 s_bulk_need = 0;
@@ -209,6 +290,7 @@ void cmd_uart_poll(void)
             s_state = ST_LEN_L;
             break;
 
+        /* 拼好短帧长度后，按缓冲区容量决定接收还是重新找帧头。 */
         case ST_LEN_L:
             s_need |= b;
             s_len = 0;
@@ -245,6 +327,7 @@ void cmd_uart_poll(void)
             s_state = ST_BULK_LEN3;
             break;
 
+        /* 拼好大帧长度后检查输入缓冲区容量。 */
         case ST_BULK_LEN3:
             s_bulk_need |= (uint32_t)b;
             s_bulk_len = 0;

@@ -24,6 +24,35 @@ python3 "$OTP_PATCH_ROOT/tools/build_flash_boot_mock_otp.py" \
 
 3.usage
 
-(1) 实体 OTP。按 `formal/size.json` 配置镜像，将 `formal/v2-sram.bin` 放入 OTP 补丁区，应用写入 Flash 后启动。板上已有匹配的 OTP 补丁时，只需更新 Flash 应用。
+正式和模拟 NO3 均按参考 ROM 交接时的 25 MHz 时钟计算 UART 分频。主机串口使用 115200 8N1。
 
-(2) 模拟 OTP。将 `flash/no3-flash-test.bin`（空白）或 `flash-seeded/no3-flash-test.bin`（预置）写入 Flash 后复位。串口操作见 [NO3 README](otp_main_only_full_test_uart_NO3/README.md)。
+### 直接使用正式 BIN
+
+以下产物配套用于与 `tools/qsh_rom.txt` 匹配的 QSH ECO 样片。
+
+| 固件 | 写入位置 | 内容 |
+| --- | --- | --- |
+| [实体 OTP 合并 BIN](otp_patch_driver/otp_patch_eco_merged.bin) | 文件偏移与整片 OTP 偏移一致 | 4,094 字节，已合入索引、长度、CRC32 和补丁载荷 |
+| [正式 NO3 应用](otp_main_only_full_test_uart_NO3/otp_main_only_full_test_uart_NO3_production.bin) | Flash 偏移 `0x0000` | 7,784 字节，含 256 字节 ROM 启动头，程序入口为 `0x10000000` |
+
+`otp_patch_driver/otp_patch.bin` 供旧 Ali 工具使用。本节的 ECO 配套固件以上表链接为准。
+
+- 已有配套 OTP 补丁的板卡，只更新上表中的 NO3 应用。
+- 首次固化使用空补丁区的板卡。量产工具按合并 BIN 中的偏移提取数据，先写入并回读 Flash 镜像，再写入 OTP 补丁、长度和 CRC32。其余 `FF` 字节是保留填充，跳过这些位置。
+- 补丁从 `0x300` 开始，共 3,326 字节，由 274 字节自解压引导和 3,052 字节压缩补丁组成。长度字段在 `0x08E`，值为 `0x0CFE`。对补丁载荷计算的 CRC32 在 `0x0D8`，值为 `0x35E3E56A`。两个字段按小端存放。
+- 确认回读正确后，最后写入合并 BIN 中 `0x08D` 的索引 `0x18`，启用偏移 `0x300` 的补丁。
+- 切到正常 Flash 启动并复位。串口用 115200 8N1，发送 `5A 01 00 00` 检查 PING，应答为 `5A 01 00 00 00`。发送 `5A 04 00 00` 检查 GET_INFO，正式版应答为 `5A 04 00 00 04 01 00 1A 00`。更多用例见 [NO3 串口测试命令](test_file/NO3串口测试命令.md)。
+
+### 模拟 OTP
+
+将 `flash/no3-flash-test.bin`（空白）或 `flash-seeded/no3-flash-test.bin`（预置）写入 Flash 后复位。ROM 先加载引导代码和模拟 V2。V2 接管中断后，通过 ROM 读取并校验独立的 NO3 启动头和程序，然后交给 NO3 处理看门狗。`--otp-identity` 可选择 `programmed`、`blank` 或 `protected` 来验证 UID 和批次号读取。串口操作见 [NO3 README](otp_main_only_full_test_uart_NO3/README.md)。
+
+### 串口验收
+
+- 手工使用串口助手。选择板卡对应的 COM 口，设为 115200 8N1，关闭流控，发送和接收均选 HEX。PING、GET_INFO 通过后发 `5A 50 00 00` 执行四项自检。全通过时应答为 `5A 50 00 00 04 00 00 00 00`。各条手工测试见 [空片验证与串口测试顺序](test_file/NO3空片验证与串口测试顺序.md) 第 1 节起。
+- 自动化从仓库根目录运行 Python 测试脚本。脚本依赖 `pyserial`。将示例的 `COM19` 换成板卡实际端口。空片一键命令串见测试顺序第 0.2 节，128 KB 大帧测试见第 0.3 节。
+
+```sh
+python test_tools/指令自检/selftest.py COM19 --mask 0x0008
+python otp_main_only_full_test_uart_NO3/test_tools/sm4_slot_test.py COM19 --runs 0 --gcm
+```

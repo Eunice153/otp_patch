@@ -44,7 +44,7 @@ LOAD_PUBKEY/EXPORT_KEY 不参与 SM2_ENC，只用于主机侧校验。
 加密/解密主流程：
     GENKEY(3)
     GETPUBKEY(3)              -> pub（SM2_ENC 用这个公钥）
-    SM2_ENC(std=1, pub, k, pt)
+    SM2_ENC(format=0x81, pub, pt)，随机数由设备生成
     SM2_DEC(3, std=1, pt_len, ct)
 
 可选的主机侧校验（不参与 SM2_ENC）：

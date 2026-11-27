@@ -17,6 +17,7 @@ SM4 密钥槽路径验证 / 128KB 速率测试
     python3 sm4_slot_test.py COM24
     python3 sm4_slot_test.py COM24 --runs 3
     python3 sm4_slot_test.py COM24 --runs 0          # 只做正确性
+    python3 sm4_slot_test.py COM24 --runs 0 --gcm    # 正确性测试增加 GCM
     python3 sm4_slot_test.py COM24 --skip-correctness # 只测速率（跳过导出）
 """
 
@@ -73,8 +74,13 @@ CMD_GENKEY = 0x11
 CMD_SM4_EXPORT = 0x13
 CMD_LOAD_PUBKEY = 0x15
 CMD_SM4_CRYPT = 0x20
+CMD_SM4_GCM_ENC = 0x21
+CMD_SM4_GCM_DEC = 0x22
 
 KEY_ID_TMP_SM4 = 5
+GCM_IV_BYTES = 12
+GCM_TAG_BYTES = 16
+GCM_FRAME_BYTES = 512
 
 # --------------------------------------------------------------------------
 # SM4 参考实现（GB/T 32907，已用标准向量与 OpenSSL 校验）
@@ -175,6 +181,40 @@ def sm4_cbc_decrypt(key, iv, data):
         out += bytes(a ^ b for a, b in zip(blk, prev))
         prev = data[i:i + 16]
     return out
+
+
+# 在 GCM 使用的有限域中执行一轮 GHASH 乘法。
+def _ghash_multiply(value, hash_key):
+    product = 0
+    for bit in range(127, -1, -1):
+        if (value >> bit) & 1:
+            product ^= hash_key
+        low_bit = hash_key & 1
+        hash_key >>= 1
+        if low_bit:
+            hash_key ^= 0xE1000000000000000000000000000000
+    return product
+
+
+def sm4_gcm_reference(key, iv, aad, plaintext):
+    """上位机参考，用于比对密文及 16 字节标签。"""
+    rk = _key_schedule(key)
+    ciphertext = bytearray()
+    for offset in range(0, len(plaintext), 16):
+        counter = offset // 16 + 2
+        mask = _block(iv + counter.to_bytes(4, "big"), rk)
+        ciphertext.extend(a ^ b for a, b in zip(plaintext[offset:offset + 16], mask))
+
+    hash_key = int.from_bytes(_block(bytes(16), rk), "big")
+    lengths = (len(aad) * 8).to_bytes(8, "big") + (len(ciphertext) * 8).to_bytes(8, "big")
+    auth_input = aad + bytes(-len(aad) % 16) + ciphertext + bytes(-len(ciphertext) % 16) + lengths
+    state = 0
+    for offset in range(0, len(auth_input), 16):
+        value = int.from_bytes(auth_input[offset:offset + 16], "big")
+        state = _ghash_multiply(state ^ value, hash_key)
+
+    tag_mask = int.from_bytes(_block(iv + bytes((0, 0, 0, 1)), rk), "big")
+    return bytes(ciphertext), (state ^ tag_mask).to_bytes(GCM_TAG_BYTES, "big")
 
 
 # --------------------------------------------------------------------------
@@ -340,7 +380,46 @@ def recover_key(link):
     return sm2_decrypt(ct, TEST_D)
 
 
-def test_correctness(link, key):
+def sm4_gcm_request(link, command, iv, aad, data, tag=b""):
+    # 槽号、IV 长度、标签长度、AAD 长度（小端）、口令长度。槽 5 不带口令。
+    payload = bytes([KEY_ID_TMP_SM4, GCM_IV_BYTES, GCM_TAG_BYTES])
+    payload += len(aad).to_bytes(2, "little") + bytes(1) + iv + aad + tag + data
+    cmd, status, out = link.command(command, payload)
+    if cmd != command:
+        raise RuntimeError("GCM 应答命令错误 cmd=%02X，期望 %02X" % (cmd, command))
+    return bytes([status]) + out
+
+
+# 与主机参考值比对加解密，并验证错误标签与 AAD 会被拒绝。
+def test_gcm(link, key):
+    print("\n[1.1] SM4 密钥槽 5 正确性（GCM）")
+    # 小帧包含 6 字节头和 12 字节 IV。解密帧还需要携带 16 字节标签。
+    encrypt_limit = GCM_FRAME_BYTES - 6 - GCM_IV_BYTES
+    decrypt_limit = encrypt_limit - GCM_TAG_BYTES
+    profiles = ((0, 0), (20, 0), (0, 17), (20, 33), (0, decrypt_limit), (0, encrypt_limit))
+    ok = True
+    for index, (aad_len, data_len) in enumerate(profiles, 1):
+        iv = index.to_bytes(GCM_IV_BYTES, "big")
+        aad = bytes(range(aad_len))
+        plaintext = bytes(i & 0xFF for i in range(data_len))
+        ciphertext, tag = sm4_gcm_reference(key, iv, aad, plaintext)
+        label = "AAD %d B / 数据 %d B" % (aad_len, data_len)
+        result = sm4_gcm_request(link, CMD_SM4_GCM_ENC, iv, aad, plaintext)
+        ok &= check("GCM 加密 " + label, result, b"\x00" + ciphertext + tag)
+        if aad_len + data_len <= decrypt_limit:
+            result = sm4_gcm_request(link, CMD_SM4_GCM_DEC, iv, aad, ciphertext, tag)
+            ok &= check("GCM 解密 " + label, result, b"\x00" + plaintext)
+        if aad and plaintext:
+            wrong_tag = bytes([tag[0] ^ 1]) + tag[1:]
+            result = sm4_gcm_request(link, CMD_SM4_GCM_DEC, iv, aad, ciphertext, wrong_tag)
+            ok &= check("GCM 错误标签拒绝且无明文", result, b"\xFC")
+            wrong_aad = bytes([aad[0] ^ 1]) + aad[1:]
+            result = sm4_gcm_request(link, CMD_SM4_GCM_DEC, iv, wrong_aad, ciphertext, tag)
+            ok &= check("GCM AAD 篡改拒绝且无明文", result, b"\xFC")
+    return ok
+
+
+def test_correctness(link, key, gcm=False):
     print("\n[1] SM4 密钥槽 5 正确性（ECB/CBC，5 组长度）")
     iv = bytes(range(16))
     ok = True
@@ -360,6 +439,9 @@ def test_correctness(link, key):
 
         dec = sm4_crypt(link, 1, 1, iv, ct)
         ok &= check("CBC 解密 %3d B" % n, dec, pt)
+    # 按命令行选项追加 GCM，用原来的 ECB/CBC 用例覆盖基本模式。
+    if gcm:
+        ok &= test_gcm(link, key)
     return ok
 
 
@@ -482,7 +564,10 @@ def main():
                     help="只测速率，跳过导出/正确性")
     ap.add_argument("--cbc-rate", action="store_true",
                     help="同时测 CBC 128KB 加解密速率（默认只测 ECB）")
+    ap.add_argument("--gcm", action="store_true", help="在正确性测试中追加 SM4-GCM 用例")
     args = ap.parse_args()
+    if args.gcm and args.skip_correctness:
+        ap.error("--gcm 需要执行正确性测试，不能与 --skip-correctness 同用")
 
     if args.runs is None:
         try:
@@ -499,7 +584,7 @@ def main():
         if not args.skip_correctness:
             key = recover_key(link)
             print("恢复出的 SM4 密钥: " + key.hex(" ").upper())
-            ok = test_correctness(link, key)
+            ok = test_correctness(link, key, gcm=args.gcm)
         else:
             cmd, status, _ = link.command(CMD_GENKEY, bytes([KEY_ID_TMP_SM4]))
             if cmd != CMD_GENKEY or status != 0:

@@ -6,6 +6,9 @@ SECTIONS
         KEEP(*(.text.entry))
         *(.text*)
         *(.rodata* .srodata*)
+        /* Keep the following NO3 Flash header word-aligned. */
+        . = ALIGN(4);
+        flash_payload_end = .;
     }
     .data : { *(.data* .sdata*) }
     .bss (NOLOAD) : { *(.bss* .sbss* COMMON) }

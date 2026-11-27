@@ -16,6 +16,10 @@ HAL_TRNG_GenerateRandomNumber = 0x01234567;
 HAL_TRNG_Init = 0x01234567;
 HAL_IWDG_DeInit = 0x01234567; */
 boot_sm2_sign = 0x0100a140;
+/* sm2_dmem + 0x60, the SM2 base-point order in the reference ROM. */
+v2_sm2_group_order_le = 0x01002b30;
+/* sm2_dmem + 0xa0, aligned little-endian Gx and Gy. */
+v2_sm2_base_le = 0x01002b70;
 boot_sm2_encrypt = 0x01009e30;
 HAL_SM4_Decrypt = 0x0100550e;
 goto_next_mstatus = 0x10138fc8;
@@ -63,11 +67,17 @@ __riscv_save_8 = v2_rom_save + 0x0;
 __riscv_restore_8 = v2_rom_save + 0x38;
 
 HAL_SM4_Init = 0x0100548e;
+/* 模拟启动只替换 OTP 读写，GCM 继续调用 ECO ROM。 */
+HAL_SM4_CTR_Crypt = 0x01005532;
+HAL_SM4_GCM_Decrypt_Init = 0x010059a4;
+HAL_SM4_GCM_Decrypt_Update = 0x01005a2c;
+HAL_SM4_GCM_Decrypt_Final = 0x01005c52;
 
 rom_goto_next = 0x01009c24;
 rom_log_en = 0x10138514;
 otp_decoder_entry = 0x1013f14e;
 rom_crc32 = 0x0100a42c;
+rom_boot_flash_read = 0x0100a428;
 
 HAL_IWDG_Init = 0x01007e6c;
 

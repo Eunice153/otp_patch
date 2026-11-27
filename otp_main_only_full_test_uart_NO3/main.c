@@ -51,6 +51,12 @@ const uint8_t SM2_G[] = {
     0xd0, 0xa9, 0x87, 0x7c, 0xc6, 0x2a, 0x47, 0x40, 0x02, 0xdf, 0x32, 0xe5, 0x21, 0x39, 0xf0, 0xa0,
 };
 
+/**
+ * @brief 将输入字节逆序写入另一缓冲区。
+ * @param dest 输出缓冲区，至少 length 字节。
+ * @param src 输入缓冲区，与 dest 使用独立存储。
+ * @param length 复制的字节数。
+ */
 static void copy_reverse(uint8_t *dest, uint8_t *src, uint32_t length)
 {
     for (uint32_t i = 0; i < length; i++)
@@ -59,6 +65,11 @@ static void copy_reverse(uint8_t *dest, uint8_t *src, uint32_t length)
     }
 }
 
+/**
+ * @brief 原地反转一个缓冲区的字节顺序。
+ * @param idx 待反转的缓冲区。
+ * @param length 缓冲区的字节数。
+ */
 static void arr_reverse(uint8_t *idx, uint32_t length)
 {
     uint8_t temp;
@@ -71,6 +82,14 @@ static void arr_reverse(uint8_t *idx, uint32_t length)
 }
 
 
+/**
+ * @brief 反复对输入和递增的大端计数器做 SM3，截取所需的输出长度。
+ * @param Z 输入数据。
+ * @param Zlen 输入的字节数。
+ * @param out 派生结果的输出缓冲区。
+ * @param out_len 所需输出字节数。
+ * @return 成功返回 true，输入或输出指针为空或长度为零时返回 false。
+ */
 bool HAL_OTBN_SM3_KDF(uint8_t *Z, uint32_t Zlen, uint8_t *out, uint32_t out_len)
 {
     uint32_t ct = 0x1;
@@ -100,90 +119,22 @@ bool HAL_OTBN_SM3_KDF(uint8_t *Z, uint32_t Zlen, uint8_t *out, uint32_t out_len)
     return true;
 }
 
-bool boot_sm2_encrypt(uint8_t *plaintext, uint8_t *ciphertext, uint32_t klen, uint8_t *random_num, uint8_t *public_key, bool standard_mode)
-{
-    HAL_OTBN_Init();
-    struct HAL_OTBN_ECC256_ScalarMult_Param scalar_p;
-    uint8_t k[0x20];
-    uint8_t C1[0x40];
-    uint8_t Gx[0x20];
-    uint8_t Gy[0x20];
-    uint8_t xy[0x40];
-    uint8_t pub_x[0x20];
-    uint8_t pub_y[0x20];
-    uint8_t t[klen];
-    uint8_t is_zero_number = 0;
-    uint8_t C2[klen];
-    uint8_t C3[0x20];
-
-    // kG:
-    copy_reverse(k, random_num, 0x20);
-    memcpy(Gx, SM2_G, 0x20);
-    memcpy(Gy, SM2_G + 0x20, 0x20);
-    arr_reverse(Gx, 0x20);
-    arr_reverse(Gy, 0x20);
-    scalar_p.scalar = (uint32_t *)k;
-    scalar_p.point_x = (uint32_t *)Gx;
-    scalar_p.point_y = (uint32_t *)Gy;
-    scalar_p.result_x = (uint32_t *)&C1[0x00];
-    scalar_p.result_y = (uint32_t *)&C1[0x20];
-    HAL_OTBN_ECC256_ScalarMult_Polling(HAL_OTBN_ECC256_CURVE_SM2, &scalar_p);
-    arr_reverse(&C1[0x00], 0x20);
-    arr_reverse(&C1[0x20], 0x20);
-
-    // kP:
-    copy_reverse(pub_x, public_key, 0x20);
-    copy_reverse(pub_y, public_key + 0x20, 0x20);
-    scalar_p.scalar = (uint32_t *)k;
-    scalar_p.point_x = (uint32_t *)pub_x;
-    scalar_p.point_y = (uint32_t *)pub_y;
-    scalar_p.result_x = (uint32_t *)&xy[0x00];
-    scalar_p.result_y = (uint32_t *)&xy[0x20];
-    HAL_OTBN_ECC256_ScalarMult_Polling(HAL_OTBN_ECC256_CURVE_SM2, &scalar_p);
-    arr_reverse(&xy[0x00], 0x20);
-    arr_reverse(&xy[0x20], 0x20);
-
-    // KDF
-    HAL_OTBN_SM3_KDF(xy, 0x40, t, klen);
-    for(uint8_t i = 0; i < klen; i++)
-    {
-        if(t[i] == 0x00)
-            is_zero_number++;
-    }
-    if(is_zero_number == klen)
-        return false;
-
-    // C2=M⊕t
-    for (uint8_t i = 0; i < klen; i++)
-    {
-        C2[i] = t[i] ^ plaintext[i];
-    }
-
-    // C3 = Hash(x2||M||y2)
-    HAL_OTBN_SM3_Init();
-    HAL_OTBN_SM3_Update(&xy[0x00], 0x20);
-    HAL_OTBN_SM3_Update(plaintext, klen);
-    HAL_OTBN_SM3_Update(&xy[0x20], 0x20);
-    HAL_OTBN_SM3_Final(C3);
-
-    if (standard_mode)
-    {
-        memcpy(ciphertext, C1, 0x40);
-        memcpy(ciphertext + 0x40, C3, 0x20);
-        memcpy(ciphertext + 0x60, C2, klen);
-    }
-    else
-    {
-        memcpy(ciphertext, C1, 0x40);
-        memcpy(ciphertext + 0x40, C2, klen);
-        memcpy(ciphertext + 0x40 + klen, C3, 0x20);
-    }
-    return true;
-}
-
-
+/**
+ * @brief 验证密文中的曲线点，校验摘要后写入恢复出的明文。
+ * @param ciphertext 输入密文，至少 klen 加 96 字节。
+ * @param plaintext 明文输出缓冲区，至少有 klen 字节。
+ * @param klen 预期明文字节数，允许 1 到 64。
+ * @param private_key 32 字节大端私钥。
+ * @param standard_mode 为 true 时按 C1C3C2 解析，为 false 时按 C1C2C3 解析。
+ * @return 输出明文时返回 true，参数无效、曲线点或摘要校验失败时返回 false。
+ */
 bool boot_sm2_decrypt(uint8_t *ciphertext, uint8_t *plaintext, uint32_t klen, uint8_t *private_key, bool standard_mode)
 {
+    /* Check input pointers and length before accessing the work buffers. */
+    if (!ciphertext || !plaintext || !private_key ||
+        !klen || klen > SM2_DECRYPT_MESSAGE_MAXLENGTH)
+        return false;
+
     uint8_t pri_key[0x20];
     uint8_t rG_x[0x20];
     uint8_t rG_y[0x20];
@@ -242,6 +193,9 @@ bool boot_sm2_decrypt(uint8_t *ciphertext, uint8_t *plaintext, uint32_t klen, ui
     return false;
 }
 
+/**
+ * @brief 清理 OTBN 校验和与数据区，再加载 SM2 指令及初始化数据。
+ */
 static void ls_otbn_fireware_init()
 {
     HAL_OTBN_Checksum_Clear();
@@ -250,64 +204,16 @@ static void ls_otbn_fireware_init()
     HAL_OTBN_DMEM_Write(0, (uint32_t *)sm2_dmem, LS_OTBN_SM2_DMEM_SIZE);
 }
 
-bool boot_sm2_sign(uint8_t *private_key, uint8_t *msg, uint8_t *random_num, uint8_t *sign)
-{
-    uint8_t pri_key[32];
-    uint32_t remote_random_addr;
-    uint32_t remote_mode_addr;
-    uint32_t mode;
-    uint32_t remote_addr_d0;
-    uint32_t remote_addr_d1;
-    uint32_t remote_addr_r;
-    uint32_t remote_addr_s;
-    uint32_t remote_addr_msg;
-    uint8_t rev_msg[32];
-    uint8_t random[32];
-
-    // The length of the message must be 32 bytes
-    copy_reverse(rev_msg, msg, 32);
-    copy_reverse(pri_key, private_key, 32);
-    copy_reverse(random, random_num, 32);
-
-    ls_otbn_fireware_init();
-
-    remote_mode_addr = LS_OTBN_SM2_MODE_OFFSET;
-    remote_random_addr = LS_OTBN_SM2_RANDOM_SEED_OFFSET;
-    mode = LS_OTBN_SM2_MODE_SIGN;
-    remote_addr_d0 = LS_OTBN_SM2_D0_OFFSET;
-    remote_addr_r = LS_OTBN_SM2_R_OFFSET;
-    remote_addr_s = LS_OTBN_SM2_S_OFFSET;
-    remote_addr_msg = LS_OTBN_SM2_MSG_OFFSET;
-    remote_addr_d1 = LS_OTBN_SM2_D1_OFFSET;
-
-    if(HAL_OTBN_DMEM_Write(remote_random_addr, (uint32_t *)random, 32))
-        return false;
-
-    if(HAL_OTBN_DMEM_Write(remote_mode_addr, (uint32_t *)&mode, 4))
-        return false;
-
-    if(HAL_OTBN_DMEM_Set(remote_addr_d1, 0, 32))
-        return false;
-
-    if(HAL_OTBN_DMEM_Write(remote_addr_d0, (uint32_t *)pri_key, 32))
-        return false;
-
-    if(HAL_OTBN_DMEM_Write(remote_addr_msg, (uint32_t *)rev_msg, 32))
-        return false;
-
-    HAL_OTBN_CMD_Write_Polling(HAL_OTBN_CMD_EXECUTE);
-
-    if(HAL_OTBN_Error_Bit_Get())
-        return false;
-
-    HAL_OTBN_DMEM_Read(remote_addr_r, (uint32_t *)sign, 32);
-    HAL_OTBN_DMEM_Read(remote_addr_s, (uint32_t *)(sign + 32), 32);
-    arr_reverse(sign, 32);
-    arr_reverse(sign + 32, 32);
-    return true;
-}
-
-/* ECC Function */
+/**
+ * @brief 转换公钥、摘要和签名的字节序后，按曲线选择 OTBN 验签接口。
+ * @param curve SM2 或 P-384。
+ * @param pubkey_x 大端公钥 X 坐标。
+ * @param pubkey_y 大端公钥 Y 坐标。
+ * @param msg 大端摘要。
+ * @param sign 大端 r 和 s 顺序拼接的签名。
+ * @return 签名有效时返回 true，验签失败或曲线无效时返回 false。
+ * @note SM2 坐标、摘要和签名分量各为 32 字节，P-384 各为 48 字节。
+ */
 bool boot_ecc_verify(enum BOOT_ECC_CURVE_TYPE curve, uint8_t *pubkey_x, uint8_t *pubkey_y, uint8_t *msg, uint8_t *sign)
 {
     uint8_t _msg[0x30], _pubkey_x[0x30], _pubkey_y[0x30], _sign_r[0x30], _sign_s[0x30];
@@ -355,18 +261,27 @@ bool boot_ecc_verify(enum BOOT_ECC_CURVE_TYPE curve, uint8_t *pubkey_x, uint8_t 
 volatile uint32_t trapped_irq = 0;
 volatile uint32_t final_irq = 0;
 
-// 分开写两个处理函数
+/**
+ * @brief 记录诊断收到的 IRQ26，并清除该次软件中断请求。
+ */
 void handler_26(void) {
     final_irq = 26;
     cpu_intr_sec_clr(); // 清除 0x40022028
 }
 
+/**
+ * @brief 记录诊断收到的 IRQ27，并清除该次软件中断请求。
+ */
 void handler_27(void) {
     final_irq = 27;
     cpu_intr_sec_clr(); // 清除 0x40022028
 }
 
 
+/**
+ * @brief 注册 IRQ26 和 IRQ27 诊断处理函数，触发软件中断后记录收到的中断号。
+ * @note 此诊断例程直接访问 CLIC，用于具有相应寄存器权限的环境。
+ */
 void debug_verify_irq_number(void) {
 	rv_set_int_isr(26, handler_26);
 	rv_set_int_isr(27, handler_27);
@@ -419,6 +334,10 @@ void debug_verify_irq_number(void) {
  */
 static const char sample_password[] = "Abcd1234Efghijkm";
 
+/**
+ * @brief 用固定测试口令验证重复设置、正确口令和错误口令的应答。
+ * @return 检查全部通过时返回 0，任一应答与预期不一致时记录错误并停止。
+ */
 int Varify_Set_password_or_check()
 {
 	const char *ok_pwd = sample_password;   // 12字节，满足 12~32
@@ -463,6 +382,11 @@ int Varify_Set_password_or_check()
 }
 
 
+/**
+ * @brief 用 SM4 槽验证 TMP 密钥生成、固化、加载和销毁。
+ * @return 检查全部通过时返回 0，失败时记录错误并停止。
+ * @note 旧版板上测试会写入及销毁 OTP 记录。
+ */
 int Verify_Key_Lifecycle_Flow(void)
 {
 	const char *ok_pwd = sample_password;
@@ -549,6 +473,11 @@ int Verify_Key_Lifecycle_Flow(void)
 	return 0;
 }
 
+/**
+ * @brief 依次测试 SM2 解密、SM2 签名和 SM4 密钥的生成、固化与加载。
+ * @return 检查全部通过时返回 0，失败时记录错误并停止。
+ * @note 旧版板上测试会写入 OTP 记录。
+ */
 int Verify_All_Key_Slots_Flow(void)
 {
 	const char *ok_pwd = sample_password;
@@ -591,17 +520,29 @@ int Verify_All_Key_Slots_Flow(void)
 	LOG_I("====All_key GenerateKey、StoreKey、Load_sram_otp PASS ====");
 	return 0;
 }
-// 辅助函数：打印 64 字节 Hex 数据并换行
-void dump_pubkey_raw(const char *header, uint8_t *data)
+
+/**
+ * @brief 按调用方提供的长度打印十六进制字节，每 32 字节换行。
+ * @param header 日志标签。
+ * @param data 待打印的数据。
+ * @param length 可读数据的字节数。
+ */
+static void dump_hex(const char *header, const uint8_t *data, size_t length)
 {
 	LOG_I("%s: ", header);
-	for (int i = 0; i < 64; i++) {
+	for (size_t i = 0; i < length; i++) {
 		LOG_RAW("%02X ", data[i]);
-		if (i == 31) LOG_RAW("\r\n"); // X 和 Y 之间加个空格
+		if ((i + 1) % 32 == 0 && i + 1 < length)
+			LOG_RAW("\r\n");
 	}
-	LOG_RAW("\r\n"); // 换行
+	LOG_RAW("\r\n");
 }
 #if 0
+/**
+ * @brief 历史回环测试，尝试用 OTP 槽的公钥包裹密钥，导入 TMP 槽后比对公钥。
+ * @return 回环通过时返回 0，失败时记录错误并停止。
+ * @note 此实现位于关闭的条件编译分支。
+ */
 int Verify_Driver_Integrity_Loopback(void)
 {
 	int ret;
@@ -658,6 +599,11 @@ int Verify_Driver_Integrity_Loopback(void)
 	return 0;
 }
 #else
+/**
+ * @brief 生成 TMP 私钥，用 OTP 解密槽对应公钥加密导出，再解包到另一 TMP 槽并比对公钥。
+ * @param password OTP 解包时使用的口令。
+ * @return 回环通过时返回 0，失败时记录错误并停止。
+ */
 int Verify_Driver_Integrity_Loopback(const char *password)
 {
 	int ret;
@@ -710,8 +656,8 @@ int Verify_Driver_Integrity_Loopback(const char *password)
 	}
 
 	// 最终比对
-	dump_pubkey_raw("pubkey_ref", pubkey_ref);
-	dump_pubkey_raw("pubkey_final", pubkey_final);
+	dump_hex("pubkey_ref", pubkey_ref, sizeof(pubkey_ref));
+	dump_hex("pubkey_final", pubkey_final, sizeof(pubkey_final));
 	for (int i = 0; i < 64; i++) {
 		if (pubkey_ref[i] != pubkey_final[i]) {
 			LOG_I("Data mismatch! Decryption failed to restore key.");
@@ -724,14 +670,14 @@ int Verify_Driver_Integrity_Loopback(const char *password)
 	return 0;
 }
 #endif
+#if RUN_LEGACY_TESTS
 /**
- * @brief 自动化验证 SM2 加解密、签名验签以及 SM4 ECB/CBC 链路
- * 验证逻辑：
- * 1. SM2: 使用 ID 0 公钥加密 -> 使用 ID 0 私钥解密 -> 比对明文
- * 2. SM2: 使用 ID 1 私钥签名 -> 使用 ID 0 公钥验签 -> 校验结果
- * 3. SM4: 使用 ID 2 (OTP) 密钥进行 ECB/CBC 加解密 -> 比对明文
+ * @brief 使用 OTP 槽测试 SM2 加解密、签名验签和 SM4 ECB/CBC。
+ * @param password OTP 运算所需的口令。
+ * @return 各项检查通过时返回 0，失败时记录错误并停止。
+ * @note 仅在 RUN_LEGACY_TESTS 启用时编译。
  */
-int Verify_Crypto_Full_Path(void)
+static int Verify_Crypto_Full_Path(const char *password)
 {
 	int ret;
 	uint8_t i;
@@ -742,10 +688,7 @@ int Verify_Crypto_Full_Path(void)
 	uint8_t pubkey_otp0[64] = {0};
 	uint8_t pubkey_otp1[64] = {0};
 	uint8_t signature[64] = {0};
-	uint8_t rnd_k[32]={
-		0x0e, 0xdb, 0xf1, 0xc8, 0x27, 0x5b, 0xac, 0xeb, 0x0c, 0x56, 0x35, 0x63, 0xdc, 0xbf, 0xe1, 0xd0,
-		0x99, 0xca, 0x62, 0xba, 0xdb, 0x69, 0x1c, 0x2e, 0x5c, 0xee, 0x77, 0xf2, 0xac, 0x5c, 0x03, 0x97,
-	};
+
 	// static uint8_t iv[16] = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f};
 	uint8_t sm4_iv[16] = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f};
 
@@ -754,11 +697,12 @@ int Verify_Crypto_Full_Path(void)
 	if (ret != 0) { LOG_E("GetPubKey Fail: %d\n", ret); while(1); }
 
 	// 加密：使用公钥加密 test_plain
-	ret = Invoke_SM2_encrypt(pubkey_otp0, test_plain, 16, cipher_buf, 128, rnd_k, 1);
+	ret = Invoke_SM2_encrypt(pubkey_otp0, test_plain, 16, cipher_buf, 128, 1);
 	if (ret != 0) { LOG_E("SM2_Enc Fail: %d\n", ret); while(1); }
 
 	// 解密：使用 ID 0 私钥解密
-	ret = Invoke_SM2_decrypt(0, cipher_buf, 96 + sizeof(test_plain), recover_buf, sizeof(test_plain), 1);
+	ret = Invoke_SM2_decryptForward(0, cipher_buf, 96 + sizeof(test_plain), recover_buf,
+	                             sizeof(test_plain), 1, sizeof(recover_buf), password);
 	if (ret != 0) { LOG_E("SM2_Dec Fail: %d\n", ret); while(1); }
 
 	// 验证数据
@@ -772,11 +716,10 @@ int Verify_Crypto_Full_Path(void)
 	uint8_t digest[32];
 
 	Invoke_SM3_cal(test_plain, sizeof(test_plain), digest);
-	ret = Invoke_SM2_sign(1, digest, rnd_k, signature);
+	ret = Invoke_SM2_sign(1, digest, signature, password);
 	if (ret != 0) { LOG_E("SM2_Sign Fail: %d\n", ret); while(1); }
 
-	// 验签：使用 ID 0 的公钥验签
-	// 获取 ID 1 的公钥用于
+	// 验签使用 ID 1 的公钥
 	ret = Invoke_GetPubKey(1, pubkey_otp1);
 	if (ret != 0) { LOG_E("GetPubKey Fail: %d\n", ret); while(1); }
 	ret = Invoke_SM2_verify(pubkey_otp1, digest, signature, 64);
@@ -793,11 +736,13 @@ int Verify_Crypto_Full_Path(void)
 
 	memset(recover_buf, 0, 16);
 	// SM4 ECB 加密
-	ret = Invoke_SM4_enc_dec_process(IDx_OTP_SM4, SM4_MODE_ECB, SM4_OP_ENCRYPT, NULL, test_plain, cipher_buf, 16);
+	ret = Invoke_SM4_forward(IDx_OTP_SM4, SM4_MODE_ECB, SM4_OP_ENCRYPT, NULL,
+	                         test_plain, cipher_buf, 16, 0, sizeof(cipher_buf), password);
 	if (ret != 0) { LOG_E("SM4_ECB_Enc Fail: %d\n", ret); while(1); }
 
 	// SM4 ECB 解密
-	ret = Invoke_SM4_enc_dec_process(IDx_OTP_SM4, SM4_MODE_ECB, SM4_OP_DECRYPT, NULL, cipher_buf, recover_buf, 16);
+	ret = Invoke_SM4_forward(IDx_OTP_SM4, SM4_MODE_ECB, SM4_OP_DECRYPT, NULL,
+	                         cipher_buf, recover_buf, 16, 0, sizeof(recover_buf), password);
 	if (ret != 0) { LOG_E("SM4_ECB_Dec Fail: %d\n", ret); while(1); }
 
 	// 验证
@@ -811,12 +756,14 @@ int Verify_Crypto_Full_Path(void)
 	memset(recover_buf, 0, 16);
 
 	// SM4 CBC 加密
-	ret = Invoke_SM4_enc_dec_process(IDx_OTP_SM4, SM4_MODE_CBC, SM4_OP_ENCRYPT, sm4_iv, test_plain, cipher_buf, 16);
+	ret = Invoke_SM4_forward(IDx_OTP_SM4, SM4_MODE_CBC, SM4_OP_ENCRYPT, sm4_iv,
+	                         test_plain, cipher_buf, 16, sizeof(sm4_iv), sizeof(cipher_buf), password);
 	if (ret != 0) { LOG_E("SM4_CBC_Enc Fail: %d\n", ret); while(1); }
 
 	// SM4 CBC 解密 (注意：IV 在加密后会被更新，解密前需重置为初始状态)
 	// memset(sm4_iv, 0, 16);
-	ret = Invoke_SM4_enc_dec_process(IDx_OTP_SM4, SM4_MODE_CBC, SM4_OP_DECRYPT, sm4_iv, cipher_buf, recover_buf, 16);
+	ret = Invoke_SM4_forward(IDx_OTP_SM4, SM4_MODE_CBC, SM4_OP_DECRYPT, sm4_iv,
+	                         cipher_buf, recover_buf, 16, sizeof(sm4_iv), sizeof(recover_buf), password);
 	if (ret != 0) { LOG_E("SM4_CBC_Dec Fail: %d\n", ret); while(1); }
 
 	//验证
@@ -826,15 +773,18 @@ int Verify_Crypto_Full_Path(void)
 			while(1);
 		}
 	}
-	ret = Invoke_SM4_enc_dec_process(IDx_OTP_SM4, SM4_MODE_CBC, SM4_OP_ENCRYPT, NULL, test_plain, cipher_buf, 16);
+	ret = Invoke_SM4_forward(IDx_OTP_SM4, SM4_MODE_CBC, SM4_OP_ENCRYPT, NULL,
+	                         test_plain, cipher_buf, 16, 0, sizeof(cipher_buf), password);
 	if (ret != -2) { LOG_E("SM4_CBC_Enc INVALID_ID Fail: %d\n", ret); while(1); }
-	ret = Invoke_SM4_enc_dec_process(IDx_OTP_SM4, SM4_MODE_CBC, SM4_OP_DECRYPT, NULL, cipher_buf, recover_buf, 16);
+	ret = Invoke_SM4_forward(IDx_OTP_SM4, SM4_MODE_CBC, SM4_OP_DECRYPT, NULL,
+	                         cipher_buf, recover_buf, 16, 0, sizeof(recover_buf), password);
 	if (ret != -2) { LOG_E("SM4_CBC_Dec INVALID_ID Fail: %d\n", ret); while(1); }
 	LOG_I("==== SM2、SM4 PASS ====");
 	return 0;
 }
+#endif
 /**
- * @brief SM3 标准向量测试 (字符串 "abc")
+ * @brief 计算消息 abc 的 SM3 摘要，并逐字节和已知答案比对。
  */
 void Verify_SM3_Standard_Vector(void)
 {
@@ -854,7 +804,7 @@ void Verify_SM3_Standard_Vector(void)
 	int mismatch = 0;
 
 	Invoke_SM3_cal(test_data, test_len, out_hash);
-	dump_pubkey_raw("SM3 CAL",out_hash);
+	dump_hex("SM3 CAL", out_hash, sizeof(out_hash));
 	// 比对逻辑
 	for (int i = 0; i < 32; i++) {
 		if (out_hash[i] != expected_hash[i]) {
@@ -876,6 +826,9 @@ void Verify_SM3_Standard_Vector(void)
 typedef int (*trng_selftest_ptr_t)(void);
 /* OTP self-test wrappers are in asm_swint.c / swint_gate.S. */
 
+/**
+ * @brief 等待 UART1 FIFO 和移位寄存器发送完成，轮询达到上限后返回。
+ */
 static void uart_wait_tx_idle(void)
 {
 	for (volatile uint32_t i = 0; i < 1000000; i++)
@@ -885,6 +838,10 @@ static void uart_wait_tx_idle(void)
 	}
 }
 
+/**
+ * @brief 完成 NO3 板级初始化，切换到客户命令串口并持续轮询处理请求。
+ * @return 主循环持续运行。若执行到函数末尾，则返回 0。
+ */
 int main()
 {
 	// sys_init_none();
@@ -908,6 +865,27 @@ int main()
 	io_cfg_output(PA05);
 	io_clr_pin(PA05);
 
+	/*后让看门狗不复位*/
+	uint32_t before = READ_REG(*(volatile uint32_t *)0x400A7C00);//0x400A7C00:wdg clk
+	WRITE_REG(*(volatile uint32_t *)0x400A7C00, 0x2000);
+	uint32_t after = READ_REG(*(volatile uint32_t *)0x400A7C00);
+	if (before == after) {
+	// 如果值没变，说明在用户模式下没有写权限！
+		LOG_E("Write 0x400A7C00 Failed: Unprivileged Access\n");
+	} else {
+		LOG_I("Write 0x400A7C00 Success!\n");
+	}
+	before = READ_REG(*(volatile uint32_t *)0x400A7C10);//0x400A7C10:wdg reset
+	WRITE_REG(*(volatile uint32_t *)0x400A7C10, 0x2000);
+	after = READ_REG(*(volatile uint32_t *)0x400A7C10);
+	if (before == after) {
+	// 如果值没变，说明在用户模式下没有写权限！
+		LOG_E("Write 0x400A7C10 Failed: Unprivileged Access\n");
+	} else {
+		LOG_I("Write 0x400A7C10 Success!\n");
+	}
+
+/* 旧板上自测含 OTP 写入，只有启用此编译开关才运行。 */
 #if RUN_LEGACY_TESTS
 	int value;
 	value =Varify_Set_password_or_check();
@@ -926,7 +904,7 @@ int main()
 	if (value!=0) {
 		LOG_E("Verify_Driver_Integrity_Loopback failed = %d", value);
 	}
-	value =Verify_Crypto_Full_Path();
+	value = Verify_Crypto_Full_Path(sample_password);
 	if (value!=0) {
 		LOG_E("Verify_Crypto_Full_Path failed = %d", value);
 	}

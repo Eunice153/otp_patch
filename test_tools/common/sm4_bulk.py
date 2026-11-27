@@ -37,6 +37,7 @@ def build_payload(mode, op, iv, data, slot=ID_TMP_SM4):
     return payload
 
 
+# 在超时约束内按指定次数分段读取所需字节。
 def read_exact(ser, n, timeout, reads=1):
     buf = bytearray()
     deadline = time.monotonic() + timeout
@@ -50,6 +51,7 @@ def read_exact(ser, n, timeout, reads=1):
     return bytes(buf)
 
 
+# 解析大数据应答的状态和四字节长度，再读满数据。
 def read_response(ser, timeout, reads=1):
     """扫描 5A 40，返回 (status, data, raw)。"""
     deadline = time.monotonic() + timeout

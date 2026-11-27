@@ -18,8 +18,11 @@ DEFAULT_SDK = ROOT / "build" / "no3" / "sdk_a1aa15141050"
 ARCH = ["-mabi=ilp32f", "-march=rv32imafc_zifencei_xtheade"]
 OPT_FLAGS = [
     "-Oz", "-fno-tree-tail-merge", "-flto", "-finline-functions-called-once",
-    "-fno-if-conversion", "-fno-if-conversion2", "-fno-tree-dominator-opts",
-    "-fno-reorder-functions", "-fno-reorder-blocks",
+    "-fno-if-conversion", "-fno-tree-dominator-opts",
+    "-fno-reorder-functions",
+    # The trap entry owns s11. The other flags reduce the packed V2 image.
+    "-ffixed-s11", "-fno-caller-saves", "-fno-move-loop-invariants",
+    "-mno-explicit-relocs",  # Use the relocations selected for the packed V2 image.
 ]
 EXPANDED = 0x1011C000
 OTPCOPY = 0x1013F14E
@@ -77,21 +80,28 @@ def rom_bytes():
     rom = bytearray(ROM_LIMIT)
     valid = bytearray(ROM_LIMIT)
     reference = (ROOT / "tools" / "qsh_rom.txt").read_text()
-    for address, value in re.findall(
-            r"^\s*([0-9a-f]+):\t([0-9a-f]{4}|[0-9a-f]{8})[ \t]+\S", reference, re.M):
+    rows = re.findall(
+        r"^\s*([0-9a-f]+):\t([0-9a-f]{4}|[0-9a-f]{8})[ \t]+\S", reference, re.M)
+    # Data rows list a series of little-endian halfwords before the ASCII column.
+    rows += re.findall(
+        r"^\s*([0-9a-f]+):\t([0-9a-f]{4}(?: [0-9a-f]{4})+)[ \t]{2,}.*$",
+        reference, re.M)
+    for address, values in rows:
         offset = int(address, 16) - 0x01000000
-        raw = bytes.fromhex(value)[::-1]
+        raw = b"".join(bytes.fromhex(value)[::-1] for value in values.split())
         if 0 <= offset <= ROM_LIMIT - len(raw):
             rom[offset:offset + len(raw)] = raw
             valid[offset:offset + len(raw)] = bytes([1]) * len(raw)
     return bytes(rom), bytes(valid)
 
 
+# 计算一个带固定低位的 Elias 整数编码需要的控制位数。
 def number_cost(value, order=0):
     high = (value + (1 << order) - 1) >> order
     return high.bit_length() * 2 - 1 + order
 
 
+# 按重复串长度选择解压器能识别的本地匹配前缀。
 def local_prefix_cost(length):
     if length == 2:
         return 1
@@ -152,6 +162,7 @@ def select_tokens(data, rom, valid):
     return any_token, match_token, any_cost[0]
 
 
+# 打包控制位和字面数据。字面数据放在对应控制字节之后。
 class BitStream:
     def __init__(self):
         self.data = bytearray()
@@ -169,6 +180,7 @@ class BitStream:
         for bit in range(count - 1, -1, -1):
             self.write_bit(value >> bit)
 
+    # 先写高位的 Elias 编码，再写指定数量的低位。
     def write_number(self, value, order=0):
         biased = value + (1 << order) - 1
         high = biased >> order
@@ -179,6 +191,7 @@ class BitStream:
         self.write_bits(biased, order)
 
 
+# 把最省位的匹配序列写入流，同时记录会读到的 ROM 字节。
 def encode(data, rom, valid):
     any_token, match_token, bit_cost = select_tokens(data, rom, valid)
     stream = BitStream()
@@ -214,6 +227,7 @@ def encode(data, rom, valid):
     return bytes(stream.data), dictionary
 
 
+# 在上位机复现解压器，核对压缩结果能逐字节还原输入。
 def decode(encoded, rom, expanded_size):
     data = bytearray()
     cursor, reservoir = 0, 1
@@ -268,6 +282,7 @@ def decode(encoded, rom, expanded_size):
     return bytes(data)
 
 
+# 读取 ELF 入口和符号表，定位压缩流在镜像中的起止位置。
 def read_decoder_elf(path):
     data = path.read_bytes()
     if data[:7] != b'\x7fELF\x01\x01\x01':
@@ -299,6 +314,7 @@ def read_decoder_elf(path):
     return entry, symbols
 
 
+# 压缩 V2，编译带长度和 CRC 的解压器，并记录镜像总大小。
 def pack_v2(directory, tc):
     expanded = (directory / "expanded.bin").read_bytes()
     rom, valid = rom_bytes()
@@ -311,12 +327,12 @@ def pack_v2(directory, tc):
     linker = decoder_linker.read_text()
     if "v2_expanded_entry =" not in linker:
         decoder_linker.write_text(linker + "\n" + f"v2_expanded_entry = {EXPANDED:#x};\n")
-    template = (DRIVER / "decoder_bits.S.in").read_text()
     crc = zlib.crc32(expanded)
-    source = template.replace("@EXPANDED_END@", hex(EXPANDED + len(expanded)))
-    source = source.replace("@EXPANDED_CRC@", hex(crc))
-    (directory / "decoder.S").write_text(source)
+    # 复制固定汇编，用编译参数传入本次镜像的输出上界和 CRC。
+    shutil.copy2(DRIVER / "decoder_bits.S", directory / "decoder.S")
     run(directory, [tool(tc, "gcc"), *ARCH, "-nostdlib", "-T", "decoder.ld",
+                         f"-DV2_EXPANDED_END={EXPANDED + len(expanded):#x}",
+                         f"-DV2_EXPANDED_CRC={crc:#x}",
                          "-Wl,-Map=decoder.map", "-o", "decoder.elf", "decoder.S"])
     run(directory, [tool(tc, "objcopy"), "-O", "binary", "decoder.elf", "v2-sram.bin"])
 
@@ -364,6 +380,7 @@ def write_rom_helpers(directory):
     (directory / "v2_rom_helpers.inc").write_text('\n'.join(sections) + '\n', encoding="ascii")
 
 
+# 把当前源码、链接脚本和 ROM 封装放入构建目录。
 def prepare_v2(directory, sdk, rom_symbols):
     directory.mkdir(parents=True, exist_ok=True)
     for name in ("otp_patch.c", "otp_patch.h", "otp_patch.ld", "decoder.ld", "v2_swint_request.h"):
@@ -373,10 +390,12 @@ def prepare_v2(directory, sdk, rom_symbols):
     return [*PATCH_FLAGS, f"-I{directory}", *(f"-I{sdk / name}" for name in PATCH_INCLUDES)]
 
 
+# 用芯片对应的工具链和 SDK 编译 V2。
 def compile_v2(directory, tc, flags):
     run(directory, [tool(tc, "gcc"), *flags, *OPT_FLAGS, "-c", "otp_patch.c", "-o", "v2.o"])
 
 
+# 按目标 SRAM 地址链接 V2，并只提取需要压缩的 .text。
 def link_v2(directory, tc, flags):
     run(directory, [tool(tc, "gcc"), *flags, *OPT_FLAGS, *(f"-Wl,-u,{name}" for name in RETAIN),
                     "-T", "otp_patch.ld", "-T", "rom_sym.ld",
@@ -413,6 +432,7 @@ def main():
     flags = prepare_v2(directory, sdk, DRIVER / "rom_sym.ld")
     compile_v2(directory, tc, flags)
     link_v2(directory, tc, flags)
+    # 按解压器和压缩数据的总和检查可烧录空间。
     if pack_v2(directory, tc) > OTP_CAPACITY:
         raise ValueError("V2 exceeds the OTP region 0x300–0xFFF")
 

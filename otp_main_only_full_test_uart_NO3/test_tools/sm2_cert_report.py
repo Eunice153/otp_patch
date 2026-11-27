@@ -10,7 +10,7 @@ SM2 正确性验证报告生成器（串口命令接口）
       上位机解出私钥 d，计算 P=dG，与设备公钥比对
   (2) 加密：5 组固定明文 + 固定 k，设备加密，上位机独立解密校验
   (3) 解密：5 组设备密文 -> 设备解密；再用上位机参考实现加密 -> 设备解密
-  (4) 签名：5 组 SM3 摘要 + 固定 k，设备签名，上位机独立验签
+  (4) 签名：5 组 SM3 摘要，设备生成随机数并签名，上位机独立验签
   (5) 验证：设备验签正常签名(01)、篡改签名(00)、上位机签名(01)
 
 输出：默认写到脚本同目录的 sm2_cert_report.md
@@ -99,6 +99,7 @@ CMD_GETPUBKEY = 0x12
 CMD_EXPORT = 0x13
 CMD_LOAD_PUBKEY = 0x15
 CMD_SM2_ENC = 0x23
+SM2_ENC_DEVICE_RANDOM = 0x81  # Device-generated random number, standard ciphertext.
 CMD_SM2_DEC = 0x24
 CMD_SM2_SIGN = 0x30
 CMD_SM2_VERIFY = 0x31
@@ -201,7 +202,15 @@ def sm2_encrypt(pub, pt, k):
 
 def sm2_decrypt(ct, d):
     """std=1：C1(64) || C3(32) || C2(N)"""
-    C1 = (int.from_bytes(ct[:32], "big"), int.from_bytes(ct[32:64], "big"))
+    if len(ct) <= 96:
+        raise ValueError("SM2 密文缺少明文对应的数据")
+    x1 = int.from_bytes(ct[:32], "big")
+    y1 = int.from_bytes(ct[32:64], "big")
+    # Reject invalid curve points before checking the ciphertext with a private key.
+    if x1 >= P_CURVE or y1 >= P_CURVE or (
+            y1 * y1 - (x1 * x1 * x1 + A_CURVE * x1 + B_CURVE)) % P_CURVE:
+        raise ValueError("C1 不在 SM2 曲线上")
+    C1 = (x1, y1)
     C3 = ct[64:96]
     C2 = ct[96:]
     S = ec_mul(int(d), C1)
@@ -336,8 +345,8 @@ def recover_pair(link, slot):
     return d, pub, pub_from_priv(d)
 
 
-def sm2_enc_dev(link, pub, k, pt):
-    payload = bytes([1]) + pub + k + pt
+def sm2_enc_dev(link, pub, pt):
+    payload = bytes([SM2_ENC_DEVICE_RANDOM]) + pub + pt
     cmd, status, ct = link.command(CMD_SM2_ENC, payload)
     if cmd != CMD_SM2_ENC or status != 0:
         raise RuntimeError("SM2_ENC 失败 cmd=%02X status=%02X" % (cmd, status))
@@ -356,8 +365,9 @@ def sm2_dec_dev(link, slot, ct, pt_len):
     return pt
 
 
-def sm2_sign_dev(link, slot, digest, k):
-    payload = bytes([slot]) + digest + k
+# 只发送槽号和摘要，由设备内部生成签名随机数。
+def sm2_sign_dev(link, slot, digest):
+    payload = bytes([slot]) + digest
     cmd, status, sig = link.command(CMD_SM2_SIGN, payload)
     if cmd != CMD_SM2_SIGN or status != 0 or len(sig) != 64:
         raise RuntimeError("SM2_SIGN 失败 cmd=%02X status=%02X len=%d"
@@ -419,11 +429,11 @@ def build_report(args, key3_rows, key4_rows, pub3, enc_rows,
 
     md.append("#### (2) 加密\n\n")
     md.append("加密使用槽 3 第 5 组密钥对，公钥：`%s`。\n\n" % hx(pub3))
-    md.append("| 组 | 明文长度 | 明文 | k（32 B） | 设备密文（96+L B） | 上位机解密校验 | 结论 |\n")
-    md.append("|---|---|---|---|---|---|---|\n")
-    for i, L, pt, k, ct, ok in enc_rows:
-        md.append("| %d | %d B | `%s` | `%s` | `%s` | %s | %s |\n"
-                  % (i, L, hx(pt), hx(k), hx(ct),
+    md.append("| 组 | 明文长度 | 明文 | 设备密文（96+L B） | 上位机解密校验 | 结论 |\n")
+    md.append("|---|---|---|---|---|---|\n")
+    for i, L, pt, ct, ok in enc_rows:
+        md.append("| %d | %d B | `%s` | `%s` | %s | %s |\n"
+                  % (i, L, hx(pt), hx(ct),
                      "与明文一致" if ok else "与明文不一致", verdict(ok)))
     md.append("\n")
 
@@ -440,11 +450,11 @@ def build_report(args, key3_rows, key4_rows, pub3, enc_rows,
 
     md.append("#### (4) 签名\n\n")
     md.append("签名使用槽 4 第 5 组密钥对；摘要为对应明文的 SM3。\n\n")
-    md.append("| 组 | 明文长度 | 摘要（32 B） | k（32 B） | 设备签名（64 B） | 上位机验签 | 结论 |\n")
-    md.append("|---|---|---|---|---|---|---|\n")
-    for i, L, digest, k, sig, ok in sign_rows:
-        md.append("| %d | %d B | `%s` | `%s` | `%s` | %s | %s |\n"
-                  % (i, L, hx(digest), hx(k), hx(sig),
+    md.append("| 组 | 明文长度 | 摘要（32 B） | 设备签名（64 B） | 上位机验签 | 结论 |\n")
+    md.append("|---|---|---|---|---|---|\n")
+    for i, L, digest, sig, ok in sign_rows:
+        md.append("| %d | %d B | `%s` | `%s` | %s | %s |\n"
+                  % (i, L, hx(digest), hx(sig),
                      "通过" if ok else "失败", verdict(ok)))
     md.append("\n")
 
@@ -518,13 +528,12 @@ def main():
         dev_cts = []
         for i, L in enumerate(LENS):
             pt = make_pt(L)
-            k = fixed_k("LS-SM2-ENC-%d" % (i + 1))
-            ct = sm2_enc_dev(link, pub3, k, pt)
+            ct = sm2_enc_dev(link, pub3, pt)
             ext_pt = sm2_decrypt(ct, d3)
             ok = (ext_pt == pt)
             if not ok:
                 failures.append("加密第 %d 组外部解密不一致" % (i + 1))
-            enc_rows.append((i + 1, L, pt, k, ct, ok))
+            enc_rows.append((i + 1, L, pt, ct, ok))
             dev_cts.append(ct)
             print("      第 %d 组（%d B）：%s" % (i + 1, L, verdict(ok)), flush=True)
 
@@ -561,12 +570,11 @@ def main():
         for i, L in enumerate(LENS):
             pt = make_pt(L)
             digest = sm3(pt)
-            k = fixed_k("LS-SM2-SIGN-%d" % (i + 1))
-            sig = sm2_sign_dev(link, ID_TMP_SIGN, digest, k)
+            sig = sm2_sign_dev(link, ID_TMP_SIGN, digest)
             ok = sm2_verify(pub4, digest, sig)
             if not ok:
                 failures.append("签名第 %d 组上位机验签失败" % (i + 1))
-            sign_rows.append((i + 1, L, digest, k, sig, ok))
+            sign_rows.append((i + 1, L, digest, sig, ok))
             sigs.append(sig)
             digests.append(digest)
             print("      第 %d 组（%d B）：%s" % (i + 1, L, verdict(ok)), flush=True)

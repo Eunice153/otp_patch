@@ -131,7 +131,8 @@ ct: 64B C1 || 32B C3 || key_len
 ### SM2_ENC
 
 ```text
-请求: [std] + pub(64) + k(32) + pt
+请求: [format] + pub(64) + pt
+format: 0x80 = 旧格式, 0x81 = 新格式；V2 通过硬件 TRNG 生成 k
 应答: C1(64) + C3(32) + C2(pt_len)
 ```
 
@@ -148,7 +149,7 @@ ct: 64B C1 || 32B C3 || pt_len
 ### SM2_SIGN
 
 ```text
-请求: [id] + digest(32) + k(32)
+请求: [id] + digest(32) + [OTP 槽 1 的口令]
 id: 1 = OTP 签名槽, 4 = 临时签名槽
 应答: 64B 签名 (r 32B || s 32B)
 ```
@@ -169,10 +170,10 @@ id: 1 = OTP 签名槽, 4 = 临时签名槽
   bit0 TRNG
   bit1 SM3 KAT
   bit2 SM4 KAT
-  bit3 SM2 KAT
+  bit3 SM2 生成、签名、验签
 ```
 
-SELFTEST 只使用 RAM 临时槽，不写 OTP。
+选中 SM2 分项时，设备会在 RAM 临时签名槽 4 重新生成密钥，再签名并验签，槽内已有密钥会被替换。签名随机数由 V2 内部硬件 TRNG 生成。
 
 ### GET_UID
 

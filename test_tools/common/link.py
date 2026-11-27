@@ -40,6 +40,7 @@ CMD_KEY_DESTROY = 0x18
 
 CMD_SM4_CRYPT = 0x20
 CMD_SM2_ENC = 0x23
+SM2_ENC_DEVICE_RANDOM = 0x80
 CMD_SM2_DEC = 0x24
 CMD_SM2_SIGN = 0x30
 CMD_SM2_VERIFY = 0x31
@@ -72,6 +73,13 @@ def build_frame(cmd, data=b""):
                   (len(data) >> 8) & 0xFF, len(data) & 0xFF]) + data
 
 
+def sm2_encrypt_request(public_key, plaintext, standard=1):
+    """Build the device-random SM2 request from its public key and plaintext."""
+    if len(public_key) != 64 or not 1 <= len(plaintext) <= 255 or standard not in (0, 1):
+        raise ValueError("SM2 加密公钥、明文长度或格式无效")
+    return bytes((SM2_ENC_DEVICE_RANDOM | standard,)) + public_key + plaintext
+
+
 def hex_bytes(data):
     return " ".join("%02X" % b for b in data)
 
@@ -93,6 +101,7 @@ class Link:
         except Exception:
             pass
 
+    # 发送一次短请求并读取应答头、状态和完整数据。
     def command(self, cmd, data=b"", timeout=10.0):
         """发一帧，返回 (cmd, status, data, raw)；超时返回 None。
 

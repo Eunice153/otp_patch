@@ -55,7 +55,7 @@ python3 sm2/sm2加解密/sm2_crypt.py COM24 --lengths 16,32,64
 ```text
 GENKEY(3) -> GETPUBKEY(3) -> 导出私钥 d
 每组长度 L:
-  SM2_ENC(std=1, pub, k_dev, pt)
+  SM2_ENC(format=0x81, pub, pt)
   上位机用 d 解密设备密文
   SM2_DEC(3, std=1, L, ct_dev)
   SM2_ENC 由上位机生成 ct_host

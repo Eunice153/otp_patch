@@ -1,3 +1,7 @@
+/* 构建时通过 -D 传入展开结束地址和预期 CRC，汇编器将它们编码为立即数。 */
+#if !defined(V2_EXPANDED_END) || !defined(V2_EXPANDED_CRC)
+#error "Missing expanded V2 end address or CRC"
+#endif
 
 /* A literal run is followed by a match or the end of output.
  * Match prefixes are 1 (two-byte local), 00x (three/four-byte local),
@@ -7,6 +11,7 @@
 .section .text.otp_entry,"ax",@progbits
 .global otp_patch_init
 .type otp_patch_init,@function
+/* 从 OTP 搬运区读取压缩流，把 V2 展开到 0x1011C000。 */
 otp_patch_init:
     addi sp, sp, -0x10
     sw ra, 0xC(sp)
@@ -14,11 +19,22 @@ otp_patch_init:
     la t3, packed_end
     li t2, 0x1011C000
     mv a1, t2
-    li t6, @EXPANDED_END@
+    li t6, V2_EXPANDED_END
+    /* 用带哨兵的位寄存器记录当前字节剩余的控制位。 */
     li a2, 1
 .Lnext:
     jal .Lbit
-    beqz a3, .Lliteral
+    bnez a3, .Lmatch
+    /* Copy literals before falling through to their following match. */
+.Lliteral:
+    li a5, 1
+    jal .Lnumber
+    addi a7, a4, -1
+    mv a6, a0
+    add a0, a0, a7
+    bgtu a0, t3, .Lfailed
+    jal .Lcopy
+/* 根据前缀区分短距离匹配、长距离匹配或 ROM 字典引用。 */
 .Lmatch:
     jal .Lbit
     li a7, 2
@@ -27,7 +43,30 @@ otp_patch_init:
     bnez a3, .Llong
     jal .Lbit
     addi a7, a3, 3
-    j .Lbackref
+    /* The short local match falls through to its distance decoder. */
+/* 将编码距离换算成字节，在已展开数据中定位复制源。 */
+.Lbackref:
+    li a5, 6
+    jal .Lnumber
+    addi a4, a4, -63
+    slli a4, a4, 1
+    sub a6, a1, a4
+    bltu a6, t2, .Lfailed
+.Lcopy_match:
+    jal .Lcopy
+    j .Lnext
+/* 先检查输出上界，再逐字节拷贝，以支持源和目标重叠。 */
+.Lcopy:
+    /* Reuse the run length register as the checked destination end. */
+    add a7, a7, a1
+    bgtu a7, t6, .Lfailed
+.Lbyte:
+    th.lbuia t4, (a6), 1, 0
+    th.sbia t4, (a1), 1, 0
+    bne a1, a7, .Lbyte
+    beq a1, t6, .Lfinish
+    ret
+
 .Llong:
     jal .Lbit
     li a5, 0
@@ -41,50 +80,23 @@ otp_patch_init:
     li a4, 0
     li a5, 15
     jal .Lbits
-    slli a6, a4, 1
-    add a4, a6, a7
+    /* The ROM index is in halfwords. Check the complete source span. */
+    th.addsl a6, a7, a4, 1
     li t4, 0xBB40
-    bgtu a4, t4, .Lfailed
+    bgtu a6, t4, .Lfailed
     lui t4, 0x1000
-    add a6, a6, t4
+    th.addsl a6, t4, a4, 1
     j .Lcopy_match
 
-.Lliteral:
-    li a5, 1
-    jal .Lnumber
-    addi a7, a4, -1
-    mv a6, a0
-    add a0, a0, a7
-    bgtu a0, t3, .Lfailed
-    jal .Lcopy
-    j .Lmatch
 
-.Lbackref:
-    li a5, 6
-    jal .Lnumber
-    addi a4, a4, -63
-    slli a4, a4, 1
-    sub a6, a1, a4
-    bltu a6, t2, .Lfailed
-.Lcopy_match:
-    jal .Lcopy
-    j .Lnext
-.Lcopy:
-    add a4, a1, a7
-    bgtu a4, t6, .Lfailed
-.Lbyte:
-    th.lbuia t4, (a6), 1, 0
-    th.sbia t4, (a1), 1, 0
-    bne a1, a4, .Lbyte
-    beq a1, t6, .Lfinish
-    ret
 
+/* 检查输入恰好用完并校验展开数据，刷新指令缓存后跳到 V2。 */
 .Lfinish:
     bne a0, t3, .Lfailed
     mv a0, t2
     sub a1, a1, t2
     call boot_crc32
-    li a7, @EXPANDED_CRC@
+    li a7, V2_EXPANDED_CRC
     bne a0, a7, .Lfailed
     fence.i
     lw ra, 0xC(sp)
@@ -128,6 +140,7 @@ otp_patch_init:
     j .Llow
 .Lnum_end:
     jr t0
+/* 长度、边界或 CRC 校验失败时停在解压器，避免进入不完整的 V2。 */
 .Lfailed:
     j .Lfailed
 .size otp_patch_init, .-otp_patch_init

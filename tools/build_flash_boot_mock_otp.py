@@ -30,6 +30,9 @@ OPT_FLAGS = [
     "-Oz", "-fno-tree-tail-merge", "-flto", "-finline-functions-called-once",
     "-fno-if-conversion", "-fno-if-conversion2", "-fno-tree-dominator-opts",
     "-fno-reorder-functions", "-fno-reorder-blocks",
+    # The trap entry owns s11. The other flags reduce the packed V2 image.
+    "-ffixed-s11", "-fno-caller-saves", "-fno-move-loop-invariants",
+    "-mno-explicit-relocs",  # Use the relocations selected for the packed V2 image.
 ]
 EXPANDED = 0x1011C000
 OTPCOPY = 0x1013F14E
@@ -119,6 +122,7 @@ def read_elf(path):
     return entry, sections, symbols
 
 
+# 校验加给 ROM 的 Flash 镜像头和实际负载一致。
 def check_header(image, payload, entry):
     if len(image) != 256+len(payload):
         raise ValueError('unexpected application image size')
@@ -132,6 +136,7 @@ def check_header(image, payload, entry):
         raise ValueError('application payload mismatch')
 
 
+# 核对模拟启动入口、映射范围以及工作区地址。
 def check_layout(entry, sections, symbols):
     if entry != 0x10000000 or symbols['Reset_Handler'] != entry:
         raise ValueError('wrong application entry')
@@ -164,11 +169,13 @@ def rom_bytes():
     return bytes(rom), bytes(valid)
 
 
+# 计算一个带固定低位的 Elias 整数编码需要的控制位数。
 def number_cost(value, order=0):
     high = (value + (1 << order) - 1) >> order
     return high.bit_length() * 2 - 1 + order
 
 
+# 按重复串长度选择解压器能识别的本地匹配前缀。
 def local_prefix_cost(length):
     if length == 2:
         return 1
@@ -229,6 +236,7 @@ def select_tokens(data, rom, valid):
     return any_token, match_token, any_cost[0]
 
 
+# 打包控制位和字面数据。字面数据放在对应控制字节之后。
 class BitStream:
     def __init__(self):
         self.data = bytearray()
@@ -246,6 +254,7 @@ class BitStream:
         for bit in range(count - 1, -1, -1):
             self.write_bit(value >> bit)
 
+    # 先写高位的 Elias 编码，再写指定数量的低位。
     def write_number(self, value, order=0):
         biased = value + (1 << order) - 1
         high = biased >> order
@@ -256,6 +265,7 @@ class BitStream:
         self.write_bits(biased, order)
 
 
+# 把最省位的匹配序列写入流，同时记录会读到的 ROM 字节。
 def encode(data, rom, valid):
     any_token, match_token, bit_cost = select_tokens(data, rom, valid)
     stream = BitStream()
@@ -291,6 +301,7 @@ def encode(data, rom, valid):
     return bytes(stream.data), dictionary
 
 
+# 在上位机复现解压器，核对压缩结果能逐字节还原输入。
 def decode(encoded, rom, expanded_size):
     data = bytearray()
     cursor, reservoir = 0, 1
@@ -345,6 +356,7 @@ def decode(encoded, rom, expanded_size):
     return bytes(data)
 
 
+# 压缩 V2，编译带长度和 CRC 的解压器，并记录镜像总大小。
 def pack_v2(directory, tc):
     expanded = (directory / "expanded.bin").read_bytes()
     rom, valid = rom_bytes()
@@ -357,12 +369,12 @@ def pack_v2(directory, tc):
     linker = decoder_linker.read_text()
     if "v2_expanded_entry =" not in linker:
         decoder_linker.write_text(linker + "\n" + f"v2_expanded_entry = {EXPANDED:#x};\n")
-    template = (DRIVER / "decoder_bits.S.in").read_text()
     crc = zlib.crc32(expanded)
-    source = template.replace("@EXPANDED_END@", hex(EXPANDED + len(expanded)))
-    source = source.replace("@EXPANDED_CRC@", hex(crc))
-    (directory / "decoder.S").write_text(source)
+    # 复制固定汇编，用编译参数传入本次镜像的输出上界和 CRC。
+    shutil.copy2(DRIVER / "decoder_bits.S", directory / "decoder.S")
     run(directory, [tool(tc, "gcc"), *ARCH, "-nostdlib", "-T", "decoder.ld",
+                         f"-DV2_EXPANDED_END={EXPANDED + len(expanded):#x}",
+                         f"-DV2_EXPANDED_CRC={crc:#x}",
                          "-Wl,-Map=decoder.map", "-o", "decoder.elf", "decoder.S"])
     run(directory, [tool(tc, "objcopy"), "-O", "binary", "decoder.elf", "v2-sram.bin"])
 
@@ -409,6 +421,7 @@ def write_rom_helpers(directory):
     (directory / "v2_rom_helpers.inc").write_text('\n'.join(sections) + '\n', encoding="ascii")
 
 
+# 把当前源码、链接脚本和 ROM 封装放入构建目录。
 def prepare_v2(directory, sdk, rom_symbols):
     directory.mkdir(parents=True, exist_ok=True)
     for name in ("otp_patch.c", "otp_patch.h", "otp_patch.ld", "decoder.ld", "v2_swint_request.h"):
@@ -418,6 +431,7 @@ def prepare_v2(directory, sdk, rom_symbols):
     return [*PATCH_FLAGS, f"-I{directory}", *(f"-I{sdk / name}" for name in PATCH_INCLUDES)]
 
 
+# 用芯片对应的工具链和 SDK 编译 V2。
 def compile_v2(directory, tc, flags):
     run(directory, [tool(tc, "gcc"), *flags, *OPT_FLAGS, "-c", "otp_patch.c", "-o", "v2.o"])
 
@@ -467,8 +481,30 @@ def c_array(name, values):
     return f"static const uint8_t {name}[{len(values)}] = {{\n\t" + ",\n\t".join(lines) + "\n};\n"
 
 
-def fixture_header(seeded):
-    header = c_array("test_uid", TEST_UID) + c_array("test_lot", TEST_LOT)
+# 身份数据和口令、密钥记录可分别配置为空白。
+def fixture_header(seeded, identity_blank):
+    uid = bytes([0xFF] * len(TEST_UID)) if identity_blank else TEST_UID
+    lot = bytes([0xFF] * len(TEST_LOT)) if identity_blank else TEST_LOT
+    # 同一份保护判断用于模拟 V2 和 SRAM OTP HAL，只有 HAL 需要存储数据。
+    header = """/* 默认开放读取。测试构建可按每 32 字节一位设置模拟读保护。 */
+#ifndef MOCK_OTP_READ_FORBIDDEN
+#define MOCK_OTP_READ_FORBIDDEN 0u
+#endif
+
+/**
+ * @brief 判断读取涉及的模拟 OTP 块是否受读保护。
+ * @param start 低 1 KiB 内的 32 字节对齐起始偏移。
+ * @param span 本次读取覆盖的字节数，取 32 或 64。
+ * @return 任一块受保护时返回 true，否则返回 false。
+ */
+static inline bool v2_otp_read_is_masked(uint32_t start, uint32_t span)
+{
+    return ((MOCK_OTP_READ_FORBIDDEN >> (start / 32)) & (span / 16 - 1u)) != 0;
+}
+
+#ifdef MOCK_OTP_STORAGE_FIXTURE
+"""
+    header += c_array("test_uid", uid) + c_array("test_lot", lot)
     if seeded:
         keys = (*(scalar.to_bytes(32, "big") for scalar in TEST_SM2_SCALARS), TEST_SM4_KEY)
         # Password: digest + commit byte. Each key: value + digest prefix + commit byte.
@@ -480,17 +516,33 @@ def fixture_header(seeded):
         # The mock stores the complement: zero bits represent erased OTP.
         header += "#define MOCK_OTP_SEEDED 1\n"
         header += c_array("persistent_fixture", bytes(value ^ 0xFF for value in records))
-    return header
+    return header + "#endif\n"
 
 
-def build_mock_v2(directory, tc, sdk, *, fixture_seeded=False):
+# 把 V2 与 SRAM 中的模拟 OTP HAL 和启动校验一起编译。
+def build_mock_v2(directory, tc, sdk, *, fixture_seeded=False,
+                  identity_fixture="programmed"):
     flags = prepare_v2(directory, sdk, SUPPORT / "rom_sym.ld")
-    flags.append("-DV2_MOCK_OTP")
+    # 只替换模拟构建副本的硬件 OTP 段，共用其余 V2 代码。
+    source = directory / "otp_patch.c"
+    code = source.read_text(encoding="utf-8")
+    hardware_otp = '#include "ls_msp_otp_ctrl.h"\n'
+    rom_helpers = '#include "v2_rom_helpers.inc"\n'
+    if code.count(hardware_otp) != 1 or code.count(rom_helpers) != 1:
+        raise ValueError("Cannot locate the hardware OTP implementation in otp_patch.c")
+    start = code.index(hardware_otp)
+    end = code.index(rom_helpers, start)
+    source.write_text(f'{code[:start]}#include "fixture_values.h"\n\n{code[end:]}',
+                      encoding="utf-8")
+    if identity_fixture == "protected":
+        # 将批次号和 UID 所在块标为受保护，让 V2 和模拟 HAL 使用同一掩码。
+        mask = 1 | (1 << (0x170 // 32))
+        flags.append(f"-DMOCK_OTP_READ_FORBIDDEN={mask:#x}u")
     support_flags = [*flags, "-mno-save-restore"]
     for name in ("mock_otp.c", "start.S", "support_boot.c", "support.ld"):
         shutil.copy2(SUPPORT / name, directory / name)
 
-    (directory / "fixture_values.h").write_text(fixture_header(fixture_seeded))
+    (directory / "fixture_values.h").write_text(fixture_header(fixture_seeded, identity_fixture == "blank"))
     proof_values = directory / "proof_values.h"
     proof_values.write_text("#define V2_EXPANDED_LENGTH 0\n#define V2_EXPANDED_CRC 0\n")
     gcc = tool(tc, "gcc")
@@ -513,6 +565,7 @@ def build_mock_v2(directory, tc, sdk, *, fixture_seeded=False):
     pack_v2(directory, tc)
 
 
+# 用同一工作区的 SWINT 共享接口构建串口测试应用。
 def build_no3(directory, tc, sdk, scons_python):
     source = directory / "no3-source"
     app = source / NO3_NAME
@@ -535,8 +588,11 @@ def build_no3(directory, tc, sdk, scons_python):
     run(directory, [tool(tc, "objcopy"), "-O", "binary", elf, "no3-sram.bin"])
 
 
-def write_payload_header(path, addresses, blobs):
-    lines = ["#define FLASH_SUPPORT_ENTRY 0x10120000u"]
+# 生成 Flash loader 所需的 V2 启动段及后续读取 NO3 时使用的校验参数。
+def write_payload_header(path, addresses, blobs, no3_size, no3_crc):
+    lines = ["#define FLASH_SUPPORT_ENTRY 0x10120000u",
+             f"#define NO3_IMAGE_BYTES {no3_size}u",
+             f"#define NO3_BODY_CRC {no3_crc:#010x}u"]
     descriptors = []
     for index, (name, address) in enumerate(addresses.items()):
         blob = blobs[name]
@@ -550,13 +606,23 @@ def write_payload_header(path, addresses, blobs):
     path.write_text("\n".join(lines))
 
 
+# 按 ROM 启动布局组装 loader、模拟 V2 和 NO3 应用。
 def pack_flash(directory, tc, sdk):
-    segment_addresses = {"sram-support.bin": 0x10120000, "v2-sram.bin": OTPCOPY,
-                         "no3-sram.bin": 0x10000000}
+    segment_addresses = {"sram-support.bin": 0x10120000, "v2-sram.bin": OTPCOPY}
     blobs = {name: (directory / name).read_bytes() for name in segment_addresses}
     if len(blobs["v2-sram.bin"]) > PACKED_SRAM_END - OTPCOPY:
         raise ValueError("compressed patch overlaps the ROM SRAM bitmap")
-    write_payload_header(directory / "flash_payload.h", segment_addresses, blobs)
+
+    # 使用正式打包脚本生成独立 NO3 启动头，供 V2 初始化后的 ROM Flash 路径读取。
+    header_tool = sdk / "tools/qsh/header_merge_non_secure.py"
+    no3 = (directory / "no3-sram.bin").read_bytes()
+    run(directory, [sys.executable, header_tool, "-i", "no3-sram.bin",
+                    "-o", "no3-image.bin", "-a", "0x10000000"])
+    no3_image = (directory / "no3-image.bin").read_bytes()
+    check_header(no3_image, no3, 0x10000000)
+    no3_crc = zlib.crc32(no3)
+    write_payload_header(directory / "flash_payload.h", segment_addresses, blobs,
+                         len(no3_image), no3_crc)
     run(directory, [tool(tc, "gcc"), "-std=c11", *ARCH, "-Os", "-msmall-data-limit=0",
                     "-ffreestanding", "-fno-builtin", "-ffunction-sections", "-fdata-sections",
                     "-nostdlib", "-Wall", "-Werror", f"-I{directory}", "-T",
@@ -565,14 +631,20 @@ def pack_flash(directory, tc, sdk):
                     "-Wl,--defsym=rom_crc32=0x0100a42c", "-o", "flash-start.elf",
                     FLASH_LOADER / "flash_start.c"])
     run(directory, [tool(tc, "objcopy"), "-O", "binary", "flash-start.elf", "flash-payload.bin"])
-    run(directory, [sys.executable, sdk / "tools/qsh/header_merge_non_secure.py",
-                    "-i", "flash-payload.bin", "-o", FLASH_IMAGE, "-a", "0x10080000"])
+    run(directory, [sys.executable, header_tool, "-i", "flash-payload.bin",
+                    "-o", "flash-loader.bin", "-a", "0x10080000"])
     payload = (directory / "flash-payload.bin").read_bytes()
-    image = (directory / FLASH_IMAGE).read_bytes()
-    check_header(image, payload, FLASH_LOAD_ADDRESS)
+    boot_image = (directory / "flash-loader.bin").read_bytes()
+    check_header(boot_image, payload, FLASH_LOAD_ADDRESS)
     entry, _, symbols = read_elf(directory / "flash-start.elf")
+
+    # NO3 独立追加到外层镜像之后，使 ROM 首次加载完全不读取 NO3。
+    if symbols["flash_payload_end"] - entry != len(payload) or len(boot_image) % 4:
+        raise ValueError("Flash loader end does not match the NO3 header offset")
+    image = boot_image + no3_image
     if entry != FLASH_LOAD_ADDRESS or not 256 < len(image) <= FLASH_WINDOW:
         raise ValueError("Flash test image outside its allowed window")
+    (directory / FLASH_IMAGE).write_bytes(image)
     segments = {}
     for index, (name, blob) in enumerate(blobs.items()):
         offset = symbols[f"payload_{index}"] - entry
@@ -581,8 +653,11 @@ def pack_flash(directory, tc, sdk):
         segments[name] = {"address": hex(segment_addresses[name]), "size": len(blob),
                           "sha256": digest(blob), "payload_offset": hex(offset),
                           "crc32": hex(zlib.crc32(blob))}
+    segments["no3-sram.bin"] = {"address": "0x10000000", "size": len(no3),
+                              "sha256": digest(no3), "payload_offset": hex(len(boot_image)),
+                              "crc32": hex(no3_crc), "header_flash_offset": hex(len(boot_image))}
     write_json(directory / "image.json", {
-        "format": "prot810-reference-flash-test-v1",
+        "format": "prot810-reference-flash-test-v2", "boot_image_size": len(boot_image),
         "rom_reference_sha256": digest((ROOT / "tools" / "qsh_rom.txt").read_bytes()),
         "flash_offset": 0, "flash_window": FLASH_WINDOW, "image_size": len(image),
         "flash_image_sha256": digest(image), "entry": hex(entry), "segments": segments,
@@ -594,19 +669,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     add_build_arguments(parser, ROOT / "build" / "flash_boot_mock_otp")
     parser.add_argument("--otp-fixture", choices=("blank", "seeded", "both"), default="blank",
-                        help="Flash OTP records at boot; the simulated UID is always present")
+                        help="Flash OTP password and key records at boot")
+    parser.add_argument("--otp-identity", choices=("programmed", "blank", "protected"),
+                        default="programmed", help="simulated UID and lot read state")
     parser.add_argument("--scons-python", type=Path, default=NO3_BUILD / "venv/bin/python")
     args = parser.parse_args()
     output, tc, sdk = resolve_build_paths(parser, args)
     scons_python = args.scons_python.absolute()
     if args.otp_fixture != "seeded":
         directory = output / "flash"
-        build_mock_v2(directory, tc, sdk)
+        build_mock_v2(directory, tc, sdk, identity_fixture=args.otp_identity)
         build_no3(directory, tc, sdk, scons_python)
         pack_flash(directory, tc, sdk)
     if args.otp_fixture != "blank":
         directory = output / "flash-seeded"
-        build_mock_v2(directory, tc, sdk, fixture_seeded=True)
+        build_mock_v2(directory, tc, sdk, fixture_seeded=True,
+                      identity_fixture=args.otp_identity)
         if args.otp_fixture == "both":
             shutil.copy2(output / "flash" / "no3-sram.bin", directory / "no3-sram.bin")
         else:

@@ -1,25 +1,28 @@
 import os
-env = Environment(ENV = os.environ)
-env['SDK_ROOT'] = Dir('../../')
-env.SConscript(env['SDK_ROOT'].File('soc/SConscript'),exports=['env'])
-src = [
-    'main.c',
-    'asm_swint.c',
-    '../otp_patch_driver/otp_patch.c',
-    env['SDK_ROOT'].File('hal_driver/src/otbn/text_array/otbn_text.c').abspath#str path
-#     env['SDK_ROOT'].File('hal_driver/src/otbn/text_array/otbn_text.c')
-#     '/home/eunice/zephyr_workspace/ls_sdk/examples/peripheral/otp_patch/otp_patch_driver/otp_patch.c',
-#     '/home/eunice/zephyr_workspace/ls_sdk/hal_driver/src/otp_patch.c',  # 确保 otp_patch.c 被包含
-#     '/home/eunice/zephyr_workspace/ls_sdk/hal_driver/src/otbn/text_array/otbn_text.c'
-]
-inc = [
-    '.',
-    './',
-    '../otp_patch_driver',
-    env['SDK_ROOT'].Dir('bootloader/boot_ram/qsh').abspath,# add boot.h contents
-#     '/home/eunice/zephyr_workspace/ls_sdk/bootloader/boot_ram/qsh',  # 添加boot.h所在目录
-#     '/home/eunice/zephyr_workspace/ls_sdk/examples/peripheral/otp_patch/otp_patch_driver'
-]
-# env.Append(CCFLAGS = '-save-temps')
-env.Append(CCFLAGS = ['-save-temps', '-fstack-usage'])
-env.app_build('otp_main_only',src,inc,ble = False)
+
+env = Environment(ENV=os.environ)
+sdk_root = ARGUMENTS.get('sdk_root', os.environ.get('SDK_ROOT'))
+if not sdk_root:
+    Exit('Specify sdk_root=<compatible SDK directory>; see README.md')
+env['SDK_ROOT'] = Dir(os.path.abspath(sdk_root))
+env['IC'] = 'qsh'
+env.SConscript(env['SDK_ROOT'].File('soc/SConscript'), exports=['env'])
+# The SDK defines flags as whitespace-separated strings. Normalize before
+# appending lists so SCons does not pass a whole string as one compiler option.
+for key in ('CCFLAGS', 'CFLAGS', 'CXXFLAGS', 'ASFLAGS', 'LINKFLAGS', 'GC_OPTION'):
+    env[key] = [word for value in Flatten([env.get(key, [])])
+                for word in str(value).split()]
+# ROM services use ROM's gp. Keep application accesses independent of gp.
+env.Append(CCFLAGS=['-msmall-data-limit=0', '-fstack-usage'])
+env.Append(LINKFLAGS=' -Wl,--no-relax ' )
+# Use the same U-mode startup, layout and V2 gate as the NO3 application.
+no3 = Dir('../otp_main_only_full_test_uart_NO3')
+env['LINKSCRIPT'] = no3.File('no3_app.ld')
+src = [no3.File(name).abspath for name in ('startup_no3.S', 'swint_gate.S', 'asm_swint.c')]
+src += ['main.c']
+inc = ['.', no3.abspath, '../otp_patch_driver',
+       env['SDK_ROOT'].Dir('bootloader/boot_ram/qsh').abspath]
+target = env.image_build('otp_main_only', src, inc, ble=False, with_startup=False)
+env['LINKFLAGS'] = [word for value in Flatten([env['LINKFLAGS']])
+                    for word in str(value).split()]
+env.plf_postaction(target)

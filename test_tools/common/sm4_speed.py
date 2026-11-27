@@ -50,6 +50,7 @@ def make_data(size):
     return bytes(((i * 37 + 0x5A) & 0xFF) for i in range(size))
 
 
+# 计量一帧 SM4 请求从发送到收到完整应答的时间。
 def one_round(link, mode, op, iv, data, timeout):
     t0 = time.perf_counter()
     res = bulk_crypt(link, mode, op, iv, data, timeout=timeout)

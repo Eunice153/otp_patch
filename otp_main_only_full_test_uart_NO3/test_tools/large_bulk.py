@@ -78,6 +78,7 @@ def read_response(ser, cmd, timeout, reads=1):
     raise TimeoutError("等待 0x%02X 应答超时" % cmd)
 
 
+# 按指定次数拆分串口写入和读取，仍使用同一逻辑大帧。
 def bulk_request(link, cmd, payload, timeout, writes=1, reads=1):
     frame = build_frame(cmd, payload)
     ser = link.ser

@@ -76,6 +76,7 @@ CMD_GETPUBKEY = 0x12
 CMD_EXPORT = 0x13
 CMD_LOAD_PUBKEY = 0x15
 CMD_SM2_ENC = 0x23
+SM2_ENC_DEVICE_RANDOM = 0x81  # Device-generated random number, standard ciphertext.
 CMD_SM2_DEC = 0x24
 CMD_SM2_SIGN = 0x30
 CMD_SM2_VERIFY = 0x31
@@ -143,7 +144,15 @@ def kdf(z, klen):
 
 def sm2_decrypt(ct, d):
     """std=1：C1(64) || C3(32) || C2(N)"""
-    C1 = (int.from_bytes(ct[:32], "big"), int.from_bytes(ct[32:64], "big"))
+    if len(ct) <= 96:
+        raise ValueError("SM2 密文缺少明文对应的数据")
+    x1 = int.from_bytes(ct[:32], "big")
+    y1 = int.from_bytes(ct[32:64], "big")
+    # Reject invalid curve points before checking the ciphertext with a private key.
+    if x1 >= P_CURVE or y1 >= P_CURVE or (
+            y1 * y1 - (x1 * x1 * x1 + A_CURVE * x1 + B_CURVE)) % P_CURVE:
+        raise ValueError("C1 不在 SM2 曲线上")
+    C1 = (x1, y1)
     C3 = ct[64:96]
     C2 = ct[96:]
     S = ec_mul(d, C1)
@@ -176,13 +185,6 @@ def sm2_verify(pub, digest, sig):
 def pub_from_priv(d):
     P = ec_mul(d, (GX, GY))
     return P[0].to_bytes(32, "big") + P[1].to_bytes(32, "big")
-
-
-def rand_k():
-    while True:
-        k = int.from_bytes(os.urandom(32), "big")
-        if 1 <= k < N_CURVE:
-            return k.to_bytes(32, "big")
 
 
 # --------------------------------------------------------------------------
@@ -282,8 +284,8 @@ def recover_priv(link, slot):
     return d
 
 
-def sm2_enc_dev(link, pub, k, pt):
-    payload = bytes([1]) + pub + k + pt
+def sm2_enc_dev(link, pub, pt):
+    payload = bytes([SM2_ENC_DEVICE_RANDOM]) + pub + pt
     cmd, status, ct = link.command(CMD_SM2_ENC, payload)
     if cmd != CMD_SM2_ENC or status != 0:
         raise RuntimeError("SM2_ENC 失败 cmd=%02X status=%02X" % (cmd, status))
@@ -302,8 +304,9 @@ def sm2_dec_dev(link, slot, ct, pt_len):
     return pt
 
 
-def sm2_sign_dev(link, slot, digest, k):
-    payload = bytes([slot]) + digest + k
+# 只发送槽号和摘要，由设备内部生成签名随机数。
+def sm2_sign_dev(link, slot, digest):
+    payload = bytes([slot]) + digest
     cmd, status, sig = link.command(CMD_SM2_SIGN, payload)
     if cmd != CMD_SM2_SIGN or status != 0 or len(sig) != 64:
         raise RuntimeError("SM2_SIGN 失败 cmd=%02X status=%02X len=%d"
@@ -350,7 +353,7 @@ def test_correctness(link):
         digest = sm3(pt)
 
         # 加密 -> 外部解密校验 -> 设备解密校验
-        ct = sm2_enc_dev(link, pub_dec, rand_k(), pt)
+        ct = sm2_enc_dev(link, pub_dec, pt)
         try:
             ext_pt = sm2_decrypt(ct, d_dec)
             ok &= check("SM2 加密外部校验 %3d B" % L, ext_pt == pt)
@@ -362,7 +365,7 @@ def test_correctness(link):
         ok &= check("SM2 解密 %3d B" % L, dev_pt == pt)
 
         # 签名 -> 外部验签 -> 设备验签 -> 篡改验签
-        sig = sm2_sign_dev(link, ID_TMP_SIGN, digest, rand_k())
+        sig = sm2_sign_dev(link, ID_TMP_SIGN, digest)
         ok &= check("SM2 签名外部验签 %3d B" % L, sm2_verify(pub_sign, digest, sig))
         ok &= check("SM2 设备验签 %3d B" % L,
                     sm2_verify_dev(link, pub_sign, digest, sig) == 1)
@@ -413,14 +416,14 @@ def test_rate(link, runs, groups=20):
     L = 16
     pt = bytes((i * 7 + 3) & 0xFF for i in range(L))
     digest = sm3(pt)
-    ct = sm2_enc_dev(link, pub_dec, rand_k(), pt)
-    sig = sm2_sign_dev(link, ID_TMP_SIGN, digest, rand_k())
+    ct = sm2_enc_dev(link, pub_dec, pt)
+    sig = sm2_sign_dev(link, ID_TMP_SIGN, digest)
 
     # 加密
     times = []
     for _ in range(runs):
         times.append(_run_batch(
-            lambda: sm2_enc_dev(link, pub_dec, rand_k(), pt), groups))
+            lambda: sm2_enc_dev(link, pub_dec, pt), groups))
     _print_rate("加密", times, "Kbps", bits_per_group=L * 8, groups=groups)
 
     # 解密
@@ -434,7 +437,7 @@ def test_rate(link, runs, groups=20):
     times = []
     for _ in range(runs):
         times.append(_run_batch(
-            lambda: sm2_sign_dev(link, ID_TMP_SIGN, digest, rand_k()), groups))
+            lambda: sm2_sign_dev(link, ID_TMP_SIGN, digest), groups))
     _print_rate("签名", times, "次/秒", groups=groups)
 
     # 验证

@@ -94,7 +94,15 @@ def sm2_encrypt(pub, pt, k):
 def sm2_decrypt(ct, d):
     """std=1：C1(64) || C3(32) || C2(N)"""
     d = int.from_bytes(d, "big") if isinstance(d, (bytes, bytearray)) else int(d)
-    C1 = (int.from_bytes(ct[:32], "big"), int.from_bytes(ct[32:64], "big"))
+    if len(ct) <= 96:
+        raise ValueError("SM2 密文缺少明文对应的数据")
+    x1 = int.from_bytes(ct[:32], "big")
+    y1 = int.from_bytes(ct[32:64], "big")
+    # Validate the encoded point before multiplying it by the recipient's private key.
+    if x1 >= P_CURVE or y1 >= P_CURVE or (
+            y1 * y1 - (x1 * x1 * x1 + A_CURVE * x1 + B_CURVE)) % P_CURVE:
+        raise ValueError("C1 不在 SM2 曲线上")
+    C1 = (x1, y1)
     C3 = ct[64:96]
     C2 = ct[96:]
     S = ec_mul(d, C1)

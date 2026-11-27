@@ -3,6 +3,12 @@
 #include "reg_sysc_sec_per.h"
 #include <stddef.h>
 
+/**
+ * @brief 复位 UART1，配置波特率、帧格式和 FIFO，供轮询收发使用。
+ * @param huart UART1 句柄，包含串口格式及接收超时设置。
+ * @retval HAL_OK UART1 已配置。
+ * @retval HAL_INVALIAD_PARAM 句柄为空或所选外设不是 UART1。
+ */
 HAL_StatusTypeDef no3_uart_poll_init(UART_HandleTypeDef *huart)
 {
     if (huart == NULL || huart->UARTX != UART1)

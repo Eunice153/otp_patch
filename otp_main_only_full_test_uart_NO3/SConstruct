@@ -20,10 +20,11 @@ env.Append(CPPDEFINES=['GLOBAL_OUTPUT_LVL=0',
                        ('HAL_UART_Init_NoIRQ', 'no3_uart_poll_init')])
 # Provide the polling initializer required by Git's UART source on the pinned SDK.
 env.Append(CFLAGS=['-include', File('uart_poll_init.h').abspath])
+# NO3 inherits the reference ROM's 25 MHz clock in both Flash handoff paths.
+env.Append(CPPDEFINES=[('SDK_HCLK_MHZ', 25)])
 sram_test = ARGUMENTS.get('sram_test') == '1'
 if sram_test:
-    # The reference board is still on the ROM's 25 MHz clock at this handoff.
-    env.Append(CPPDEFINES=['NO3_SRAM_TEST', ('SDK_HCLK_MHZ', 25)])
+    env.Append(CPPDEFINES=['NO3_SRAM_TEST'])
 src = ['startup_no3.S', 'swint_gate.S', 'main.c', 'asm_swint.c', 'cmd_uart.c',
        'cmd_dispatch.c', 'uart_poll_init.c']
 inc = ['.', '../otp_patch_driver',

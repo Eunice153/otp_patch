@@ -30,7 +30,7 @@ maybe_relaunch(__file__)
 from common.link import (  # noqa: E402
     Link, CMD_GET_INFO, CMD_KEY_LOAD, CMD_KEY_IMPORT, ID_TMP_SM4, hex_bytes,
 )
-from common.sm2_crypto import fixed_k, sm2_encrypt  # noqa: E402
+from common.sm2_crypto import rand_k, sm2_encrypt  # noqa: E402
 from common.sm2_tools import getpub  # noqa: E402
 from common.sm4_bulk import bulk_crypt  # noqa: E402
 from common.sm4_crypto import sm4_ecb_encrypt  # noqa: E402
@@ -114,8 +114,8 @@ def main():
             print("  OTP 公钥(%d): %s"
                   % (args.dec_id, hex_bytes(otp_pub)), flush=True)
 
-            k_wrap = fixed_k("sm4-import-wrap-%d" % args.dec_id)
-            wrapped = sm2_encrypt(otp_pub, key, k_wrap)
+            # 主机独立包裹密钥，串口导入只发送密文。
+            wrapped = sm2_encrypt(otp_pub, key, rand_k())
             row["wrapped"] = wrapped
             print("  包裹密文长度: %d B" % len(wrapped), flush=True)
 

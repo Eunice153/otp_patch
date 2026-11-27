@@ -26,7 +26,7 @@ from common.wsl import maybe_relaunch
 maybe_relaunch(__file__)
 
 from common.link import (  # noqa: E402
-    Link, CMD_SM2_ENC, CMD_SM2_DEC, ID_TMP_SM2_DEC, hex_bytes,
+    Link, CMD_SM2_ENC, CMD_SM2_DEC, ID_TMP_SM2_DEC, hex_bytes, sm2_encrypt_request,
 )
 from common.sm2_crypto import (  # noqa: E402
     fixed_k, sm2_decrypt, sm2_encrypt,
@@ -43,13 +43,11 @@ def run_one(link, pub, priv, length):
     row = {"length": length, "ok": False}
     pt = make_pt(length)
 
-    k_dev = fixed_k("sm2-crypt-dev-%d" % length)
-    res = link.command(CMD_SM2_ENC, bytes([1]) + pub + k_dev + pt)
+    res = link.command(CMD_SM2_ENC, sm2_encrypt_request(pub, pt))
     if not (res and res[1] == 0 and len(res[2]) == 96 + length):
         row["enc_status"] = "timeout" if res is None else "0x%02X len=%d" % (res[1], len(res[2]))
         return row
     ct_dev = res[2]
-    row["k_dev"] = k_dev
     row["ct_dev"] = ct_dev
     try:
         row["host_dec"] = (sm2_decrypt(ct_dev, priv) == pt)
@@ -136,14 +134,13 @@ def main():
     if not rows:
         md.append("准备阶段失败，未执行加解密用例。\n\n")
     else:
-        md.append("| 组 | 明文长度 | 设备 k | 设备密文 | 设备加密→上位机解密 | "
+        md.append("| 组 | 明文长度 | 设备密文 | 设备加密→上位机解密 | "
                   "设备解密(设备密文) | 上位机 k | 上位机密文 | "
                   "设备解密(上位机密文) | 结果 |\n")
-        md.append("|---|---|---|---|---|---|---|---|---|---|\n")
+        md.append("|---|---|---|---|---|---|---|---|---|\n")
         for i, r in enumerate(rows, 1):
-            md.append("| %d | %d | `%s` | `%s` | %s | %s | `%s` | `%s` | %s | %s |\n"
+            md.append("| %d | %d | `%s` | %s | %s | `%s` | `%s` | %s | %s |\n"
                       % (i, r["length"],
-                         hex_bytes(r.get("k_dev", b"")),
                          hex_bytes(r.get("ct_dev", b"")),
                          "OK" if r.get("host_dec") else "FAIL",
                          "OK" if r.get("dev_dec_dev") else "FAIL",

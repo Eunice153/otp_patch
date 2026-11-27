@@ -53,15 +53,12 @@ def run_one(link, pub, priv, idx, msg):
     digest = sm3(msg)
     row = {"idx": idx, "msg": msg, "digest": digest, "ok": False}
 
-    k_dev = fixed_k("sm2-sign-dev-%d" % idx)
-    res = link.command(CMD_SM2_SIGN,
-                       bytes([ID_TMP_SM2_SIGN]) + digest + k_dev)
+    res = link.command(CMD_SM2_SIGN, bytes([ID_TMP_SM2_SIGN]) + digest)
     if not (res and res[1] == 0 and len(res[2]) == 64):
         row["sign_status"] = ("timeout" if res is None
                               else "0x%02X len=%d" % (res[1], len(res[2])))
         return row
     sig = res[2]
-    row["k_dev"] = k_dev
     row["sig"] = sig
     row["host_verify"] = sm2_verify(pub, digest, sig)
 
@@ -85,6 +82,7 @@ def run_one(link, pub, priv, idx, msg):
     return row
 
 
+# 验证设备生成的签名，也验证设备能拒绝篡改后的摘要。
 def main():
     ap = argparse.ArgumentParser(description="SM2 签名/验签测试（临时槽 4，不写 OTP）")
     ap.add_argument("port", help="串口，例如 COM24")
@@ -134,14 +132,13 @@ def main():
         md.append("准备阶段失败，未执行签名验签用例。\n\n")
     else:
         md.append("## 设备签名\n\n")
-        md.append("| 序号 | 消息 | SM3 摘要 | 设备 k | 设备签名 | 主机验签 | "
+        md.append("| 序号 | 消息 | SM3 摘要 | 设备签名 | 主机验签 | "
                   "设备验签 | 篡改验签(应 0) | 结果 |\n")
-        md.append("|---|---|---|---|---|---|---|---|---|\n")
+        md.append("|---|---|---|---|---|---|---|---|\n")
         for r in rows:
             msg_hex = hex_bytes(r["msg"]) if r["msg"] else "（空）"
-            md.append("| %d | `%s` | `%s` | `%s` | `%s` | %s | %s | %s | %s |\n"
+            md.append("| %d | `%s` | `%s` | `%s` | %s | %s | %s | %s |\n"
                       % (r["idx"], msg_hex, hex_bytes(r["digest"]),
-                         hex_bytes(r.get("k_dev", b"")),
                          hex_bytes(r.get("sig", b"")),
                          "OK" if r.get("host_verify") else "FAIL",
                          "OK" if r.get("dev_verify") else "FAIL",

@@ -17,6 +17,10 @@ HAL_TRNG_GenerateRandomNumber = 0x01234567;
 HAL_TRNG_Init = 0x01234567;
 HAL_IWDG_DeInit = 0x01234567; */
 boot_sm2_sign = 0x0100a140;
+/* sm2_dmem + 0x60, the SM2 base-point order in the reference ROM. */
+v2_sm2_group_order_le = 0x01002b30;
+/* sm2_dmem + 0xa0, aligned little-endian Gx and Gy. */
+v2_sm2_base_le = 0x01002b70;
 boot_sm2_encrypt = 0x01009e30;
 HAL_SM4_Decrypt = 0x0100550e;
 goto_next_mstatus = 0x10138fc8;
@@ -35,6 +39,7 @@ HAL_LSSHA_Final = 0x010048b6;
 HAL_LSSHA_Update = 0x1004862;
 HAL_LSSHA_SM3_Init = 0x01004848;
 /*new func*/
+/* OTP 读调用走 V2 的封装，再跳到固定的 ECO ROM 入口。 */
 HAL_OTP_Read = v2_otp_read_veneer;
 HAL_OTP_CTRL_Init = 0x01008070;
 HAL_OTBN_SM3_Init = 0x01003796;
@@ -51,6 +56,7 @@ memset = v2_rom_memory + 0x3e;
 memcpy = v2_rom_memory + 0x26;
 __riscv_save_9 = v2_rom_save + 0x0;
 __riscv_restore_9 = v2_rom_save + 0x38;
+/* OTP 编程调用走 V2 的固定 ECO ROM 编程入口封装。 */
 HAL_OTP_Write = v2_otp_write_veneer;
 memcmp = v2_rom_memory + 0x0;
 __riscv_save_10 = v2_rom_save + 0x0;
@@ -64,5 +70,10 @@ __riscv_save_8 = v2_rom_save + 0x0;
 __riscv_restore_8 = v2_rom_save + 0x38;
 
 HAL_SM4_Init = 0x0100548e;
+HAL_SM4_CTR_Crypt = 0x01005532;
+/* 复用 ECO ROM 的 GCM 初始化、更新和最终标签计算。 */
+HAL_SM4_GCM_Decrypt_Init = 0x010059a4;
+HAL_SM4_GCM_Decrypt_Update = 0x01005a2c;
+HAL_SM4_GCM_Decrypt_Final = 0x01005c52;
 
 HAL_IWDG_Init = 0x01007e6c;

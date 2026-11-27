@@ -30,10 +30,10 @@ maybe_relaunch(__file__)
 
 from common.link import (  # noqa: E402
     Link, CMD_GET_INFO, CMD_GETPUBKEY, CMD_KEY_IMPORT, CMD_KEY_LOAD,
-    CMD_SM2_ENC, CMD_SM2_DEC, ID_TMP_SM2_DEC, hex_bytes,
+    CMD_SM2_ENC, CMD_SM2_DEC, ID_TMP_SM2_DEC, hex_bytes, sm2_encrypt_request,
 )
 from common.sm2_crypto import (  # noqa: E402
-    N_CURVE, fixed_k, pub_from_priv, rand_k, sm2_encrypt,
+    N_CURVE, pub_from_priv, rand_k, sm2_encrypt,
 )
 from common.sm2_tools import export_priv, getpub  # noqa: E402
 from common.paths import default_report, now_str, write_report  # noqa: E402
@@ -117,9 +117,8 @@ def main():
             print("  OTP 解密公钥(%d): %s" % (args.dec_id, hex_bytes(otp_pub)),
                   flush=True)
 
-            k_wrap = fixed_k("sm2-import-wrap-%d" % args.dec_id)
-            wrapped = sm2_encrypt(otp_pub, d, k_wrap)
-            row["k_wrap"] = k_wrap
+            # 主机独立包裹密钥，串口导入只发送密文。
+            wrapped = sm2_encrypt(otp_pub, d, rand_k())
             row["wrapped"] = wrapped
             print("  包裹密文长度: %d B" % len(wrapped), flush=True)
 
@@ -144,9 +143,7 @@ def main():
                     "OK" if row["export_match"] else "FAIL"), flush=True)
 
                 pt = b"import-test-1234"
-                k_enc = fixed_k("sm2-import-decrypt")
-                res = link.command(CMD_SM2_ENC,
-                                   bytes([1]) + pub_new + k_enc + pt)
+                res = link.command(CMD_SM2_ENC, sm2_encrypt_request(pub_new, pt))
                 if res and res[1] == 0 and len(res[2]) == 96 + len(pt):
                     ct = res[2]
                     row["ct"] = ct

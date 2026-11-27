@@ -29,6 +29,10 @@ void crypto_busy_exit(void);
 #define CMD_LOGOUT          0x03
 #define CMD_GET_INFO        0x04
 #define NO3_FEATURE_IMPORT_PASSWORD   (1u << 1)
+/* GET_INFO 用该位表示固件支持 GCM 串口命令。 */
+#define NO3_FEATURE_SM4_GCM           (1u << 3)
+/* GET_INFO 指示 0x23 使用由设备生成随机数的新请求。 */
+#define NO3_FEATURE_SM2_INTERNAL_K    (1u << 4)
 #define CMD_SET_PASSWORD    0x05
 #define CMD_CHECK_PASSWORD  0x06
 
@@ -43,6 +47,9 @@ void crypto_busy_exit(void);
 #define CMD_KEY_DESTROY     0x18
 
 #define CMD_SM4_CRYPT       0x20
+/* GCM 有独立的短帧命令，携带 IV、AAD 和标签参数。 */
+#define CMD_SM4_GCM_ENC     0x21
+#define CMD_SM4_GCM_DEC     0x22
 #define CMD_SM2_ENC         0x23
 #define CMD_SM2_DEC         0x24
 #define CMD_SM2_SIGN        0x30
@@ -62,7 +69,7 @@ void crypto_busy_exit(void);
  * 接收应答。中间没有帧头、偏移和 ACK。
  *
  * 0x40 PAYLOAD 和原 0x20 一致，只是 data 可到 128KB：
- *   [0] id        5=临时槽, 2=OTP 槽（需先 AUTH）
+ *   [0] id        5=临时槽, 2=OTP 槽（本帧需带口令）
  *   [1] mode      0=ECB, 1=CBC；bit7=1 表示后面跟 [pwd_len][pwd]
  *   [2] op        0=加密, 1=解密
  *   [3..]         可选 [pwd_len][口令 12~32B]

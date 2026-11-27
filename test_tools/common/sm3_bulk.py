@@ -23,6 +23,7 @@ def build_frame(data):
             len(data).to_bytes(4, "big") + data)
 
 
+# 在超时约束内按指定次数分段读取所需字节。
 def read_exact(ser, n, timeout, reads=1):
     buf = bytearray()
     deadline = time.monotonic() + timeout
@@ -36,6 +37,7 @@ def read_exact(ser, n, timeout, reads=1):
     return bytes(buf)
 
 
+# 解析大数据应答的状态和四字节长度，再读满数据。
 def read_response(ser, timeout, reads=1):
     """扫描 5A 41，返回 (status, data, raw)。"""
     deadline = time.monotonic() + timeout
