@@ -2,6 +2,8 @@
 #include "cmd_dispatch.h"
 #include "ls_hal_uart.h"
 #include "ls_msp_uart.h"
+#include "ls_msp_timer.h"
+#include "reg_sysc_app_per.h"
 #include "ls_soc_gpio.h"
 #include "ls_soc_pinmux.h"
 #include "field_manipulate.h"
@@ -11,6 +13,7 @@
 #define CMD_UART_PORT       UART1
 #define CMD_UART_TX_PIN     PN04
 #define CMD_UART_RX_PIN     PN03
+#define CMD_UART_BAUD       115200u
 
 static UART_HandleTypeDef s_huart;
 
@@ -23,9 +26,14 @@ enum {
 /* 普通半帧无后续字节时，限制 UART 状态寄存器的空轮询次数。
  * UART 寄存器访问耗时随板上时钟变化，实际恢复时间以板测为准。 */
 #define CMD_FRAME_GAP_CNT   0x4E20
-/* 大帧连续传输时，USB 转串口会有较长间隔；大数据帧用更宽的
- * 软件超时，硬件 RTO 在大数据状态下不复位状态机。 */
-#define CMD_BULK_GAP_CNT    50000000u
+/* 大帧允许 USB 串口分段。用毫秒计时，接收新字节只延长空闲期限。 */
+#define CMD_BULK_IDLE_MS    1000u
+#define CMD_BULK_SLACK_MS   2000u
+/* 8N1 每字节占 10 位。预算含 6 字节帧头、两倍线速传输时间和额外余量。 */
+#define CMD_BULK_TOTAL_MS(size) (CMD_BULK_SLACK_MS + \
+    (((size) + 6u) * 20000u + CMD_UART_BAUD - 1u) / CMD_UART_BAUD)
+_Static_assert(CMD_BULK_TOTAL_MS(CMD_BULK_MAX_DATA + CMD_BULK_MAX_EXTRA) < UINT16_MAX,
+               "Bulk receive budget must fit the millisecond counter");
 
 static uint8_t  s_state;
 static uint8_t  s_cmd;
@@ -41,6 +49,9 @@ static uint8_t  s_bulk_in[CMD_BULK_MAX_EXTRA + CMD_BULK_MAX_DATA];
 static uint8_t  s_bulk_out[CMD_BULK_MAX_DATA];
 static uint32_t s_bulk_need;
 static uint32_t s_bulk_len;
+static uint16_t s_bulk_start_ms;
+static uint16_t s_bulk_last_ms;
+static uint16_t s_bulk_timeout_ms;
 
 /**
  * @brief 判断接收状态机正在解析大帧长度还是正在接收大帧数据。
@@ -92,6 +103,22 @@ static void uart_tx_buf(const uint8_t *p, uint32_t n)
 }
 
 /**
+ * @brief 初始化 NO3 的 1 kHz 大帧计时器，不注册或启用中断。
+ */
+static void bulk_timer_init(void)
+{
+    SYSC_APP_PER->PD_PER_CLKG0 = SYSC_APP_PER_CLKG_CLR_BSTIM1_MASK;
+    SYSC_APP_PER->PD_PER_SRST0 = SYSC_APP_PER_SRST_CLR_BSTIM1_N_MASK;
+    SYSC_APP_PER->PD_PER_SRST0 = SYSC_APP_PER_SRST_SET_BSTIM1_N_MASK;
+    SYSC_APP_PER->PD_PER_CLKG0 = SYSC_APP_PER_CLKG_SET_BSTIM1_MASK;
+    LSBSTIM->IDR = UINT32_MAX;
+    LSBSTIM->PSC = SDK_PCLK_MHZ * 1000u - 1u;
+    LSBSTIM->ARR = UINT16_MAX;
+    LSBSTIM->EGR = TIMER_EGR_UG;
+    LSBSTIM->CR1 = TIMER_CR1_CEN;
+}
+
+/**
  * @brief 等待启动日志发完，将 UART1 配成 115200 8N1 轮询模式，并初始化帧状态。
  */
 void cmd_uart_init(void)
@@ -119,6 +146,7 @@ void cmd_uart_init(void)
     /* 硬件接收超时，用于半帧复位 */
     CMD_UART_PORT->RTOR = 0x05;
     REG_FIELD_WR(CMD_UART_PORT->LCR, UART_LCR_RTOEN, 1);
+    bulk_timer_init();
 
     s_state = ST_SOF;
     s_len   = 0;
@@ -195,6 +223,23 @@ static void clear_bulk_password(void)
 }
 
 /**
+ * @brief 到达空闲或整帧期限时丢弃大帧，并擦除已接收的口令。
+ */
+static void check_bulk_timeout(uint16_t now)
+{
+    /* 用无符号差值处理 16 位硬件计数器回绕。 */
+    if ((uint16_t)(now - s_bulk_last_ms) < CMD_BULK_IDLE_MS &&
+        (uint16_t)(now - s_bulk_start_ms) < s_bulk_timeout_ms)
+        return;
+
+    if (s_state == ST_BULK_DATA)
+        clear_bulk_password();
+    s_bulk_need = 0;
+    s_bulk_len = 0;
+    s_state = ST_SOF;
+}
+
+/**
  * @brief 分发完整短帧，擦除请求数据后发出应答。
  */
 static void handle_frame(void)
@@ -230,8 +275,7 @@ static void handle_bulk_frame(void)
  */
 void cmd_uart_poll(void)
 {
-    /* 接收超时：普通半帧丢弃；大数据帧正在接收时不能因为字节
-     * 间隔丢掉状态，交给下面的软件兜底计数。 */
+    /* UART 硬件的短超时只用于普通帧。大帧按独立的毫秒计时处理。 */
     if (REG_FIELD_RD(CMD_UART_PORT->RIF, UART_RTO)) {
         CMD_UART_PORT->ICR = UART_IT_RTO;
         if (s_state != ST_SOF && !bulk_state()) {
@@ -241,21 +285,16 @@ void cmd_uart_poll(void)
         }
     }
 
-    /* 硬件 RTO 在 RX FIFO 被读空后可能不再置位，这里加软件兜底：
-     * 半帧长时间没有新字节就丢弃，避免吞掉下一帧的帧头 */
     if (!uart_rx_ready()) {
-        if (s_state != ST_SOF) {
-            uint32_t limit = bulk_state() ? CMD_BULK_GAP_CNT : CMD_FRAME_GAP_CNT;
-            if (++s_idle_cnt > limit) {
-                if (s_state == ST_BULK_DATA)
-                    clear_bulk_password();
-                else if (!bulk_state())
-                    clear_frame_bytes(s_buf, s_len);
-                s_state     = ST_SOF;
-                s_len       = 0;
-                s_bulk_need = 0;
-                s_bulk_len  = 0;
-                s_idle_cnt  = 0;
+        if (bulk_state()) {
+            check_bulk_timeout((uint16_t)LSBSTIM->CNT);
+        } else if (s_state != ST_SOF) {
+            /* 短帧保留 FIFO 读空后硬件 RTO 不再置位时的兜底。 */
+            if (++s_idle_cnt > CMD_FRAME_GAP_CNT) {
+                clear_frame_bytes(s_buf, s_len);
+                s_state = ST_SOF;
+                s_len = 0;
+                s_idle_cnt = 0;
             }
         } else {
             s_idle_cnt = 0;
@@ -266,11 +305,19 @@ void cmd_uart_poll(void)
     s_idle_cnt = 0;
 
     while (uart_rx_ready()) {
+        if (bulk_state()) {
+            uint16_t now = (uint16_t)LSBSTIM->CNT;
+
+            /* 先处理到期的旧帧，再解释 FIFO 中的新字节。 */
+            check_bulk_timeout(now);
+            s_bulk_last_ms = now;
+        }
         uint8_t b = uart_rx_byte();
 
         switch (s_state) {
         case ST_SOF:
             if (b == CMD_SOF) {
+                s_bulk_start_ms = (uint16_t)LSBSTIM->CNT;
                 s_state = ST_CMD;
             }
             break;
@@ -279,6 +326,8 @@ void cmd_uart_poll(void)
             s_cmd = b;
             if (b == CMD_SM4_BULK || b == CMD_SM3_BULK) {
                 s_bulk_need = 0;
+                s_bulk_last_ms = (uint16_t)LSBSTIM->CNT;
+                s_bulk_timeout_ms = CMD_BULK_SLACK_MS;
                 s_state = ST_BULK_LEN0;
             } else {
                 s_state = ST_LEN_H;
@@ -337,6 +386,8 @@ void cmd_uart_poll(void)
                 handle_bulk_frame();
                 s_state = ST_SOF;
             } else {
+                /* 长度合法后扩大整帧预算，起点仍为原始帧头。 */
+                s_bulk_timeout_ms = CMD_BULK_TOTAL_MS(s_bulk_need);
                 s_state = ST_BULK_DATA;
             }
             break;
