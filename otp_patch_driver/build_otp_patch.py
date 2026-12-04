@@ -26,6 +26,7 @@ OPT_FLAGS = [
 ]
 EXPANDED = 0x1011C000
 OTPCOPY = 0x1013F14E
+OTP_PATCH_OFFSET = 0x300
 OTP_CAPACITY = 0xD00
 ROM_LIMIT = 0xBB40
 LITERAL, LOCAL, ROM = range(3)
@@ -323,17 +324,12 @@ def pack_v2(directory, tc):
 
     (directory / "short-data.bin").write_bytes(encoded)
     write_json(directory / "dictionary-bytes.json", dictionary)
-    decoder_linker = directory / "decoder.ld"
-    linker = decoder_linker.read_text()
-    if "v2_expanded_entry =" not in linker:
-        decoder_linker.write_text(linker + "\n" + f"v2_expanded_entry = {EXPANDED:#x};\n")
     crc = zlib.crc32(expanded)
-    # 复制固定汇编，用编译参数传入本次镜像的输出上界和 CRC。
-    shutil.copy2(DRIVER / "decoder_bits.S", directory / "decoder.S")
-    run(directory, [tool(tc, "gcc"), *ARCH, "-nostdlib", "-T", "decoder.ld",
-                         f"-DV2_EXPANDED_END={EXPANDED + len(expanded):#x}",
-                         f"-DV2_EXPANDED_CRC={crc:#x}",
-                         "-Wl,-Map=decoder.map", "-o", "decoder.elf", "decoder.S"])
+    # 汇编仓库中的解压器，在构建目录内读取本次生成的 short-data.bin。
+    run(directory, [tool(tc, "gcc"), *ARCH, "-nostdlib", "-T", DRIVER / "decoder.ld",
+                    f"-DV2_EXPANDED_END={EXPANDED + len(expanded):#x}",
+                    f"-DV2_EXPANDED_CRC={crc:#x}",
+                    "-Wl,-Map=decoder.map", "-o", "decoder.elf", DRIVER / "decoder_bits.S"])
     run(directory, [tool(tc, "objcopy"), "-O", "binary", "decoder.elf", "v2-sram.bin"])
 
     image = (directory / "v2-sram.bin").read_bytes()
@@ -355,7 +351,7 @@ def pack_v2(directory, tc):
     }
     write_json(directory / "size.json", info)
     print(directory.name, info, flush=True)
-    return len(image)
+    return image
 
 
 def write_rom_helpers(directory):
@@ -380,25 +376,23 @@ def write_rom_helpers(directory):
     (directory / "v2_rom_helpers.inc").write_text('\n'.join(sections) + '\n', encoding="ascii")
 
 
-# 把当前源码、链接脚本和 ROM 封装放入构建目录。
-def prepare_v2(directory, sdk, rom_symbols):
+# 在构建目录生成本次使用的 ROM 辅助代码，并加入头文件搜索路径。
+def prepare_v2(directory, sdk):
     directory.mkdir(parents=True, exist_ok=True)
-    for name in ("otp_patch.c", "otp_patch.h", "otp_patch.ld", "decoder.ld", "v2_swint_request.h"):
-        shutil.copy2(DRIVER / name, directory / name)
-    shutil.copy2(rom_symbols, directory / "rom_sym.ld")
     write_rom_helpers(directory)
     return [*PATCH_FLAGS, f"-I{directory}", *(f"-I{sdk / name}" for name in PATCH_INCLUDES)]
 
 
-# 用芯片对应的工具链和 SDK 编译 V2。
+# 直接编译仓库里的 V2 源码，并在构建目录生成 v2.o。
 def compile_v2(directory, tc, flags):
-    run(directory, [tool(tc, "gcc"), *flags, *OPT_FLAGS, "-c", "otp_patch.c", "-o", "v2.o"])
+    run(directory, [tool(tc, "gcc"), *flags, *OPT_FLAGS,
+                    "-c", DRIVER / "otp_patch.c", "-o", "v2.o"])
 
 
-# 按目标 SRAM 地址链接 V2，并只提取需要压缩的 .text。
+# 使用仓库中的链接脚本链接 V2，并提取需要压缩的 .text。
 def link_v2(directory, tc, flags):
     run(directory, [tool(tc, "gcc"), *flags, *OPT_FLAGS, *(f"-Wl,-u,{name}" for name in RETAIN),
-                    "-T", "otp_patch.ld", "-T", "rom_sym.ld",
+                    "-T", DRIVER / "otp_patch.ld", "-T", DRIVER / "rom_sym.ld",
                     "-Wl,-Map=expanded.map", "-o", "expanded.elf", "v2.o"])
     run(directory, [tool(tc, "objcopy"), "-O", "binary", "-j", ".text",
                     "expanded.elf", "expanded.bin"])
@@ -429,12 +423,21 @@ def main():
     add_build_arguments(parser, ROOT / "build" / "v2-compressed")
     output, tc, sdk = resolve_build_paths(parser, parser.parse_args())
     directory = output / "formal"
-    flags = prepare_v2(directory, sdk, DRIVER / "rom_sym.ld")
+    flags = prepare_v2(directory, sdk)
     compile_v2(directory, tc, flags)
     link_v2(directory, tc, flags)
-    # 按解压器和压缩数据的总和检查可烧录空间。
-    if pack_v2(directory, tc) > OTP_CAPACITY:
-        raise ValueError("V2 exceeds the OTP region 0x300–0xFFF")
+    # 用解压器与压缩数据的总长度校验 OTP 补丁区容量。
+    payload = pack_v2(directory, tc)
+    if not 0 < len(payload) <= OTP_CAPACITY:
+        raise ValueError("V2 payload size is outside the OTP patch capacity")
+
+    # 用 FF 填充补丁前的保留区，只写入 ROM 所需的索引、长度和 CRC。
+    image = bytearray(b"\xff" * OTP_PATCH_OFFSET)
+    image[0x08D] = OTP_PATCH_OFFSET // 32
+    struct.pack_into("<H", image, 0x08E, len(payload))
+    struct.pack_into("<I", image, 0x0D8, zlib.crc32(payload))
+    image.extend(payload)
+    (output / "otp_patch_eco_merged.bin").write_bytes(image)
 
 
 if __name__ == "__main__":

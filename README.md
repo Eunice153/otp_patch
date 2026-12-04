@@ -1,34 +1,62 @@
 # otp_patch prj
 
-1.git clone project with name otp_patch
+## 从源码构建
 
-2.build
+### 1. 准备环境
 
-进入仓库根目录。将 `SDK_ROOT` 设为 LS SDK 根目录，玄铁 GCC 3.0.1 加入 `PATH`。
+在 WSL 中将项目克隆到 `otp_patch` 目录，进入仓库根目录。准备 Python 3、`venv` 模块、Git 和玄铁 GCC 3.0.1。LS SDK 使用已验证的提交 `a1aa151410506a483260f85bd5de268fce0c9f6c`。正式 NO3 和 Flash 模拟版都使用 `SCons==4.8.1`。
+
+将以下两处示例路径换成本机的 SDK 根目录和工具链 `bin` 目录，然后在同一个 shell 中执行后续命令。`OTP_BUILD_DIR` 默认指向源码仓库的同级目录 `otp-build`，可在执行前指定其他输出目录。
 
 ```sh
+export SDK_ROOT=/path/to/ls_sdk
+export PATH="/path/to/Xuantie-900-gcc-elf-newlib-x86_64-v3.0.1/bin:$PATH"
 export OTP_PATCH_ROOT="$(git rev-parse --show-toplevel)"
-export OTP_BUILD_DIR="$OTP_PATCH_ROOT/../otp-build"
+export OTP_BUILD_DIR="${OTP_BUILD_DIR:-$OTP_PATCH_ROOT/../otp-build}"
 
-# otp driver
+python3 -m venv "$OTP_BUILD_DIR/venv"
+"$OTP_BUILD_DIR/venv/bin/python" -m pip install "SCons==4.8.1"
+export PATH="$OTP_BUILD_DIR/venv/bin:$PATH"
+```
+
+### 2. 编译并打包正式 OTP 补丁
+
+```sh
 python3 "$OTP_PATCH_ROOT/otp_patch_driver/build_otp_patch.py" \
   --sdk "$SDK_ROOT" --output "$OTP_BUILD_DIR"
+```
 
-# Flash 模拟 OTP
-python3 -m venv "$OTP_BUILD_DIR/venv"
-"$OTP_BUILD_DIR/venv/bin/python" -m pip install SCons==4.8.1
+裸补丁位于 `$OTP_BUILD_DIR/formal/v2-sram.bin`。脚本同时生成正式烧录用的 `$OTP_BUILD_DIR/otp_patch_eco_merged.bin`，其中包含 ROM 使用的补丁索引、长度、CRC32 和补丁载荷。其余字节以 `FF` 填充。
+
+### 3. 编译并打包正式 NO3
+
+```sh
+NO3_APP="$OTP_PATCH_ROOT/otp_main_only_full_test_uart_NO3"
+"$OTP_BUILD_DIR/venv/bin/python" -m SCons -Q -j4 -C "$NO3_APP" sdk_root="$SDK_ROOT"
+install -m 0644 "$NO3_APP/build/qsh/otp_main_only_full_test_uart_NO3_production.bin" "$OTP_BUILD_DIR/"
+```
+
+SCons 编译默认的正式版，并调用 SDK 打包工具添加 ROM 启动头。编译中间文件在应用目录的 `build/qsh/`，用于烧录的 `otp_main_only_full_test_uart_NO3_production.bin` 已放到 `$OTP_BUILD_DIR/`，与实体 OTP 合并 BIN 配套。
+
+### 4. 构建 Flash 模拟 OTP 测试镜像
+
+需要在模拟 OTP 上跑测试时，使用以下命令生成空白和预置两种镜像。
+
+```sh
 python3 "$OTP_PATCH_ROOT/tools/build_flash_boot_mock_otp.py" \
   --sdk "$SDK_ROOT" --scons-python "$OTP_BUILD_DIR/venv/bin/python" \
   --otp-fixture both --output "$OTP_BUILD_DIR"
 ```
 
-3.usage
+输出分别是 `$OTP_BUILD_DIR/flash/no3-flash-test.bin` 和 `$OTP_BUILD_DIR/flash-seeded/no3-flash-test.bin`。
+
+## 使用与验证
 
 正式和模拟 NO3 均按参考 ROM 交接时的 25 MHz 时钟计算 UART 分频。主机串口使用 115200 8N1。
 
-### 直接使用正式 BIN
+### 使用正式 BIN
 
-以下产物配套用于与 `tools/qsh_rom.txt` 匹配的 QSH ECO 样片。
+可使用上节编译生成的两份正式 BIN，也可直接使用下表链接的仓库成品。两份文件配套用于与 `tools/qsh_rom.txt` 匹配的 QSH ECO 样片。
 
 | 固件 | 写入位置 | 内容 |
 | --- | --- | --- |
