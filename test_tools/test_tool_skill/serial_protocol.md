@@ -117,16 +117,16 @@ std: 1 = 标准模式
 ### KEY_IMPORT
 
 ```text
-请求: [target, dec_id, std] + ct
+请求: [target, dec_id, std] + ct + pwd
 target: 3/4/5（临时槽）
 dec_id: 0/1（OTP SM2 解密/签名槽，用于解开包裹）
 std: 1
 ct: 64B C1 || 32B C3 || key_len
+pwd: 本次 OTP 口令，12~32B
 应答: LEN=0
 ```
 
-只写临时槽 target，不写 OTP。需要芯片已有对应 OTP 密钥；
-没有时导入会失败/拒绝。
+只写临时槽 target，不写 OTP。需要芯片已有对应 OTP 密钥。槽 1 仅在槽 0 尚未固化时可用。
 
 ### SM2_ENC
 

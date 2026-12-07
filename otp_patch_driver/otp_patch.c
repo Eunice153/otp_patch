@@ -718,11 +718,11 @@ int ExportKey(key_id_x id, uint8_t *ciphertext,bool standard_mode, size_t capaci
 /**
  * @brief 用槽内 SM2 私钥解开密钥包，校验后把密钥写入指定的 TMP 槽。
  * @param target_id 目标 TMP 槽，取 IDx_TMP_SM2_DEC、IDx_TMP_SM2_SIGN 或 IDx_TMP_SM4。
- * @param decryption_id 解包私钥槽，取 OTP 解密槽、OTP 签名槽或 TMP 解密槽。
+ * @param decryption_id 解包私钥槽，取 OTP 解密槽或 OTP 签名槽。
  * @param ciphertext 输入的加密密钥包。
  * @param standard_mode false 使用旧国标格式，true 使用新国标格式。
  * @param ciphertext_len 密钥包的字节数，等于 96 加目标密钥长度。
- * @param password 使用 OTP 私钥解包时的口令，使用 TMP 私钥时可传 NULL。
+ * @param password 本次解包所需的 OTP 口令。
  * @return 成功返回 ACK_SUCCESS，槽状态、鉴权、密钥包或解出的密钥无效时返回对应错误码。
  * @note OTP 签名槽仅在 OTP 解密槽尚未固化时可用于解包。
  */
@@ -736,8 +736,8 @@ int ImportKey(key_id_x target_id,key_id_x decryption_id, uint8_t *ciphertext, bo
 	//目标槽位合法性检查 ---
 	// 仅允许导入到临时槽位 3, 4, 5
 	if (target_id < IDx_TMP_SM2_DEC || target_id > IDx_TMP_SM4) {return ACK_ERR_INVALID_ID;}
-	if ((unsigned)decryption_id > IDx_OTP_SM2_SIGN &&
-	    decryption_id != IDx_TMP_SM2_DEC)
+	/* 导入时只接受 OTP 槽 0/1 作为解包私钥槽。 */
+	if ((unsigned)decryption_id > IDx_OTP_SM2_SIGN)
 		return ACK_ERR_INVALID_ID;
 
 	//确定预期解密长度 ---
@@ -746,19 +746,17 @@ int ImportKey(key_id_x target_id,key_id_x decryption_id, uint8_t *ciphertext, bo
 	if (ciphertext_len != SM2_OVERHEAD + key_len)
 		return ACK_ERR_INVALID_ID;
 
-	/* Authorize every import that uses an OTP private key. */
-	if (decryption_id != IDx_TMP_SM2_DEC) {
-		ret = Load_sram_otp(decryption_id, password);
-		if (ret != ACK_SUCCESS)
-			return ret;
-		if (decryption_id == IDx_OTP_SM2_SIGN) {
-			uint32_t address = OTP_SM2_DEC_ADDR + KEY_SLOT_BYTES + 4;
-			int flag = read_otp_flag(address);
+	/* 每次导入都先校验本次口令，再加载用于解包的 OTP 私钥。 */
+	ret = Load_sram_otp(decryption_id, password);
+	if (ret != ACK_SUCCESS)
+		return ret;
+	if (decryption_id == IDx_OTP_SM2_SIGN) {
+		uint32_t address = OTP_SM2_DEC_ADDR + KEY_SLOT_BYTES + 4;
+		int flag = read_otp_flag(address);
 
-			/* The signing key is a bootstrap root until slot 0 is provisioned. */
-			if (flag != ACK_SLOT_NO_SET)
-				return flag ? flag : ACK_ERR_NO_PERMISSION;
-		}
+		/* OTP 槽 1 仅在槽 0 尚未固化时可用于解包。 */
+		if (flag != ACK_SLOT_NO_SET)
+			return flag ? flag : ACK_ERR_NO_PERMISSION;
 	}
 	if (!key_buffers.valid[decryption_id])
 		return ACK_SLOT_NO_SET;

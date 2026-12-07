@@ -60,14 +60,14 @@ python3 "$OTP_PATCH_ROOT/tools/build_flash_boot_mock_otp.py" \
 
 | 固件 | 写入位置 | 内容 |
 | --- | --- | --- |
-| [实体 OTP 合并 BIN](otp_patch_driver/otp_patch_eco_merged.bin) | 文件偏移与整片 OTP 偏移一致 | 4,094 字节，已合入索引、长度、CRC32 和补丁载荷 |
+| [实体 OTP 合并 BIN](otp_patch_driver/otp_patch_eco_merged.bin) | 文件偏移与整片 OTP 偏移一致 | 4,088 字节，已合入索引、长度、CRC32 和补丁载荷 |
 | [正式 NO3 应用](otp_main_only_full_test_uart_NO3/otp_main_only_full_test_uart_NO3_production.bin) | Flash 偏移 `0x0000` | 8,032 字节，含 256 字节 ROM 启动头，程序入口为 `0x10000000` |
 
 `otp_patch_driver/otp_patch.bin` 供旧 Ali 工具使用。本节的 ECO 配套固件以上表链接为准。
 
-- 已有配套 OTP 补丁的板卡，只更新上表中的 NO3 应用。
+- 已固化与当前版本配套的 OTP 补丁的板卡，只更新上表中的 NO3 应用。
 - 首次固化使用空补丁区的板卡。量产工具按合并 BIN 中的偏移提取数据，先写入并回读 Flash 镜像，再写入 OTP 补丁、长度和 CRC32。其余 `FF` 字节是保留填充，跳过这些位置。
-- 补丁从 `0x300` 开始，共 3,326 字节，由 274 字节自解压引导和 3,052 字节压缩补丁组成。长度字段在 `0x08E`，值为 `0x0CFE`。对补丁载荷计算的 CRC32 在 `0x0D8`，值为 `0x35E3E56A`。两个字段按小端存放。
+- 补丁从 `0x300` 开始，共 3,320 字节，由 274 字节自解压引导和 3,046 字节压缩补丁组成。长度字段在 `0x08E`，值为 `0x0CF8`。对补丁载荷计算的 CRC32 在 `0x0D8`，值为 `0x8CAFD7D7`。两个字段按小端存放。
 - 确认回读正确后，最后写入合并 BIN 中 `0x08D` 的索引 `0x18`，启用偏移 `0x300` 的补丁。
 - 切到正常 Flash 启动并复位。串口用 115200 8N1，发送 `5A 01 00 00` 检查 PING，应答为 `5A 01 00 00 00`。发送 `5A 04 00 00` 检查 GET_INFO，正式版应答为 `5A 04 00 00 04 01 00 1A 00`。更多用例见 [NO3 串口测试命令](test_file/NO3串口测试命令.md)。
 
