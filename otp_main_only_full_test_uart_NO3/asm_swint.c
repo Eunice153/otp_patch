@@ -1,7 +1,24 @@
 #include "asm_swint.h"
 #include "v2_swint_request.h"
+#include "cmd_dispatch.h"
 
 extern int no3_v2_call(uint32_t operation, const struct v2_request *request);
+
+/**
+ * @brief 提交 V2 请求，并在 SM2/SM3/SM4 运算期间拉高 PH00 状态脚。
+ * @param operation V2 操作号，仅密码运算的 Invoke 使用本包装。
+ * @param request V2 请求参数。
+ * @return V2 返回的状态码，软件中断传输失败时返回传输错误。
+ */
+static int v2_call_sm_busy(uint32_t operation, const struct v2_request *request)
+{
+	int ret;
+
+	crypto_busy_enter();
+	ret = no3_v2_call(operation, request);
+	crypto_busy_exit();
+	return ret;
+}
 
 /**
  * @brief 封装设置口令请求，由 V2 将口令摘要写入 OTP。
@@ -174,7 +191,7 @@ int Invoke_SM2_encrypt(const uint8_t *public_key,const uint8_t *plaintext, size_
 		[V2_SM2_ENCRYPT_MODE] = (uint32_t)(uintptr_t)(standard_mode),
 		[V2_SM2_ENCRYPT_PUBLIC_KEY_LENGTH] = (uint32_t)(uintptr_t)(0x40),
 	} };
-	return no3_v2_call(V2_SM2_ENCRYPT, &call);
+	return v2_call_sm_busy(V2_SM2_ENCRYPT, &call);
 }
 
 /**
@@ -200,7 +217,7 @@ int Invoke_SM2_decrypt(key_id_x id, const uint8_t *ciphertext, size_t ct_len,
 		[V2_SM2_DECRYPT_CAPACITY] = (uint32_t)(uintptr_t)(pt_len),
 		[V2_SM2_DECRYPT_PASSWORD] = (uint32_t)(uintptr_t)(0),
 	} };
-	return no3_v2_call(V2_SM2_DECRYPT, &call);
+	return v2_call_sm_busy(V2_SM2_DECRYPT, &call);
 }
 
 /**
@@ -223,7 +240,7 @@ int Invoke_SM2_sign(key_id_x id, const uint8_t *digest, uint8_t *signature,
 		[V2_SM2_SIGN_CAPACITY] = 64,
 		[V2_SM2_SIGN_PASSWORD] = (uint32_t)(uintptr_t)password,
 	} };
-	return no3_v2_call(V2_SM2_SIGN, &call);
+	return v2_call_sm_busy(V2_SM2_SIGN, &call);
 }
 
 /**
@@ -244,7 +261,7 @@ int Invoke_SM2_verify(const uint8_t *public_key, const uint8_t *message_digest, 
 		[V2_SM2_VERIFY_PUBLIC_KEY_LENGTH] = (uint32_t)(uintptr_t)(0x40),
 		[V2_SM2_VERIFY_DIGEST_LENGTH] = (uint32_t)(uintptr_t)(0x20),
 	} };
-	return no3_v2_call(V2_SM2_VERIFY, &call);
+	return v2_call_sm_busy(V2_SM2_VERIFY, &call);
 }
 
 /**
@@ -262,7 +279,7 @@ int Invoke_SM3_cal(const uint8_t *data, uint32_t len, uint8_t *out_hash)
 		[V2_SM3_HASH] = (uint32_t)(uintptr_t)(out_hash),
 		[V2_SM3_CAPACITY] = (uint32_t)(uintptr_t)(0x20),
 	} };
-	return no3_v2_call(V2_SM3, &call);
+	return v2_call_sm_busy(V2_SM3, &call);
 }
 
 /**
@@ -291,7 +308,7 @@ int Invoke_SM4_enc_dec_process(key_id_x id, sm4_mode_t mode, sm4_op_t op,
 		[V2_SM4_CAPACITY] = (uint32_t)(uintptr_t)(length),
 		[V2_SM4_PASSWORD] = (uint32_t)(uintptr_t)(0),
 	} };
-	return no3_v2_call(V2_SM4, &call);
+	return v2_call_sm_busy(V2_SM4, &call);
 }
 
 /**
@@ -335,7 +352,7 @@ int Invoke_SM4_KAT(const uint8_t *key, uint8_t *out, uint32_t length)
 		[V2_SM4_KAT_OUTPUT] = (uint32_t)(uintptr_t)(out),
 		[V2_SM4_KAT_LENGTH] = (uint32_t)(uintptr_t)(length),
 	} };
-	return no3_v2_call(V2_SM4_KAT, &call);
+	return v2_call_sm_busy(V2_SM4_KAT, &call);
 }
 
 /**
@@ -378,7 +395,7 @@ int Invoke_SM2_decryptForward(key_id_x id, const uint8_t *ciphertext, size_t ct_
 		[V2_SM2_DECRYPT_CAPACITY] = (uint32_t)(uintptr_t)(capacity),
 		[V2_SM2_DECRYPT_PASSWORD] = (uint32_t)(uintptr_t)(password),
 	} };
-	return no3_v2_call(V2_SM2_DECRYPT, &call);
+	return v2_call_sm_busy(V2_SM2_DECRYPT, &call);
 }
 
 /**
@@ -411,6 +428,6 @@ int Invoke_SM4_forward(key_id_x id, sm4_mode_t mode, sm4_op_t op, uint8_t *iv,
 		[V2_SM4_CAPACITY] = (uint32_t)(uintptr_t)(capacity),
 		[V2_SM4_PASSWORD] = (uint32_t)(uintptr_t)(password),
 	} };
-	return no3_v2_call(V2_SM4, &call);
+	return v2_call_sm_busy(V2_SM4, &call);
 }
 

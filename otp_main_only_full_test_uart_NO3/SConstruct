@@ -3,7 +3,11 @@ import os
 env = Environment(ENV=os.environ)
 sdk_root = ARGUMENTS.get('sdk_root', os.environ.get('SDK_ROOT'))
 if not sdk_root:
-    Exit('Specify sdk_root=<compatible SDK directory>; see README.md')
+    # Default to the SDK root two levels above this application:
+    # <sdk>/otp_patch/otp_main_only_full_test_uart_NO3
+    sdk_root = Dir('../..').abspath
+    if not os.path.isdir(os.path.join(sdk_root, 'soc')):
+        Exit('Specify sdk_root=<compatible SDK directory>; see README.md')
 env['SDK_ROOT'] = Dir(os.path.abspath(sdk_root))
 env['IC'] = 'qsh'
 env.SConscript(env['SDK_ROOT'].File('soc/SConscript'), exports=['env'])
@@ -16,12 +20,27 @@ env['LINKSCRIPT'] = File('no3_app.ld')
 # ROM services use ROM's gp. Keep application accesses independent of gp.
 env.Append(CCFLAGS=['-msmall-data-limit=0', '-fstack-usage'])
 env.Append(LINKFLAGS=' -Wl,--no-relax ' )
-env.Append(CPPDEFINES=['GLOBAL_OUTPUT_LVL=0',
-                       ('HAL_UART_Init_NoIRQ', 'no3_uart_poll_init')])
+# 应用自己提供 no3_uart_poll_init()（uart_poll_init.c），
+# SDK 里的 HAL_UART_Init_NoIRQ() 已在驱动中关闭，避免重复定义和修改外部驱动。
+# 诊断构建：打开全部日志（DBG=4），便于确认 600M 下的启动和串口输出。
+env.Append(CPPDEFINES=['GLOBAL_OUTPUT_LVL=4'])
 # Provide the polling initializer required by Git's UART source on the pinned SDK.
 env.Append(CFLAGS=['-include', File('uart_poll_init.h').abspath])
-# NO3 inherits the reference ROM's 25 MHz clock in both Flash handoff paths.
-env.Append(CPPDEFINES=[('SDK_HCLK_MHZ', 25)])
+# 时钟模式（scons clk=25 / clk=600 切换）：
+#   clk=600（默认）：DPLL 后 CPU 600 MHz、PCLK 75 MHz，115200 对应 BRR 651。
+#   clk=25         ：参考 ROM 的 25 MHz 时钟（FPGA/旧板），115200 对应 BRR 217。
+# SDK_PCLK_MHZ = SDK_HCLK_MHZ / SDK_PCLK_DIV，UART 和 LSBSTIM 都按 PCLK 计算。
+clk = str(ARGUMENTS.get('clk', os.environ.get('NO3_CLK', '600'))).lower()
+if clk.endswith('m'):
+    clk = clk[:-1]
+if clk == '600':
+    env.Append(CPPDEFINES=[('SDK_HCLK_MHZ', 600), ('SDK_PCLK_DIV', 8),
+                           ('NO3_CLK_600M', 1)])
+elif clk == '25':
+    env.Append(CPPDEFINES=[('SDK_HCLK_MHZ', 25), ('SDK_PCLK_DIV', 1),
+                           ('NO3_CLK_600M', 0)])
+else:
+    Exit('clk must be 600 or 25, got %r' % clk)
 sram_test = ARGUMENTS.get('sram_test') == '1'
 if sram_test:
     env.Append(CPPDEFINES=['NO3_SRAM_TEST'])

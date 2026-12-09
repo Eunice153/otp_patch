@@ -26,14 +26,19 @@ enum {
 /* 普通半帧无后续字节时，限制 UART 状态寄存器的空轮询次数。
  * UART 寄存器访问耗时随板上时钟变化，实际恢复时间以板测为准。 */
 #define CMD_FRAME_GAP_CNT   0x4E20
-/* 大帧允许 USB 串口分段。用毫秒计时，接收新字节只延长空闲期限。 */
-#define CMD_BULK_IDLE_MS    1000u
-#define CMD_BULK_SLACK_MS   2000u
+/* 大帧允许 USB 串口分段。用 tick 计时，接收新字节只延长空闲期限。
+ * LSBSTIM 的 PSC 字段只有 16 位，75 MHz 无法直接分频到 1 kHz；
+ * 取最大分频 65536，tick 频率约 1144 Hz，所有超时按实际频率换算。 */
+#define BULK_TIMER_PSC      0xFFFFu
+#define BULK_TICK_HZ        ((SDK_PCLK_MHZ * 1000000u) / (BULK_TIMER_PSC + 1u))
+#define BULK_MS_TO_TICKS(ms) (((ms) * BULK_TICK_HZ + 999u) / 1000u)
+#define CMD_BULK_IDLE_TICKS BULK_MS_TO_TICKS(1000u)
+#define CMD_BULK_SLACK_TICKS BULK_MS_TO_TICKS(2000u)
 /* 8N1 每字节占 10 位。预算含 6 字节帧头、两倍线速传输时间和额外余量。 */
-#define CMD_BULK_TOTAL_MS(size) (CMD_BULK_SLACK_MS + \
-    (((size) + 6u) * 20000u + CMD_UART_BAUD - 1u) / CMD_UART_BAUD)
-_Static_assert(CMD_BULK_TOTAL_MS(CMD_BULK_MAX_DATA + CMD_BULK_MAX_EXTRA) < UINT16_MAX,
-               "Bulk receive budget must fit the millisecond counter");
+#define CMD_BULK_TOTAL_TICKS(size) (CMD_BULK_SLACK_TICKS + \
+    BULK_MS_TO_TICKS((((size) + 6u) * 20000u + CMD_UART_BAUD - 1u) / CMD_UART_BAUD))
+_Static_assert(CMD_BULK_TOTAL_TICKS(CMD_BULK_MAX_DATA + CMD_BULK_MAX_EXTRA) < UINT16_MAX,
+               "Bulk receive budget must fit the 16-bit tick counter");
 
 static uint8_t  s_state;
 static uint8_t  s_cmd;
@@ -49,9 +54,9 @@ static uint8_t  s_bulk_in[CMD_BULK_MAX_EXTRA + CMD_BULK_MAX_DATA];
 static uint8_t  s_bulk_out[CMD_BULK_MAX_DATA];
 static uint32_t s_bulk_need;
 static uint32_t s_bulk_len;
-static uint16_t s_bulk_start_ms;
-static uint16_t s_bulk_last_ms;
-static uint16_t s_bulk_timeout_ms;
+static uint16_t s_bulk_start_tick;
+static uint16_t s_bulk_last_tick;
+static uint16_t s_bulk_timeout_tick;
 
 /**
  * @brief 判断接收状态机正在解析大帧长度还是正在接收大帧数据。
@@ -112,7 +117,7 @@ static void bulk_timer_init(void)
     SYSC_APP_PER->PD_PER_SRST0 = SYSC_APP_PER_SRST_SET_BSTIM1_N_MASK;
     SYSC_APP_PER->PD_PER_CLKG0 = SYSC_APP_PER_CLKG_SET_BSTIM1_MASK;
     LSBSTIM->IDR = UINT32_MAX;
-    LSBSTIM->PSC = SDK_PCLK_MHZ * 1000u - 1u;
+    LSBSTIM->PSC = BULK_TIMER_PSC;
     LSBSTIM->ARR = UINT16_MAX;
     LSBSTIM->EGR = TIMER_EGR_UG;
     LSBSTIM->CR1 = TIMER_CR1_CEN;
@@ -141,7 +146,7 @@ void cmd_uart_init(void)
     s_huart.Init.StopBits   = UART_STOPBITS1;
     s_huart.Init.WordLength = UART_BYTESIZE8;
     /* 用户模式不能访问 CLIC，用不带中断的初始化 */
-    HAL_UART_Init_NoIRQ(&s_huart);
+    no3_uart_poll_init(&s_huart);
         // LOG_I("UART1 BRR=0x%08X", UART1->BRR);
     /* 硬件接收超时，用于半帧复位 */
     CMD_UART_PORT->RTOR = 0x05;
@@ -228,8 +233,8 @@ static void clear_bulk_password(void)
 static void check_bulk_timeout(uint16_t now)
 {
     /* 用无符号差值处理 16 位硬件计数器回绕。 */
-    if ((uint16_t)(now - s_bulk_last_ms) < CMD_BULK_IDLE_MS &&
-        (uint16_t)(now - s_bulk_start_ms) < s_bulk_timeout_ms)
+    if ((uint16_t)(now - s_bulk_last_tick) < CMD_BULK_IDLE_TICKS &&
+        (uint16_t)(now - s_bulk_start_tick) < s_bulk_timeout_tick)
         return;
 
     if (s_state == ST_BULK_DATA)
@@ -310,14 +315,14 @@ void cmd_uart_poll(void)
 
             /* 先处理到期的旧帧，再解释 FIFO 中的新字节。 */
             check_bulk_timeout(now);
-            s_bulk_last_ms = now;
+            s_bulk_last_tick = now;
         }
         uint8_t b = uart_rx_byte();
 
         switch (s_state) {
         case ST_SOF:
             if (b == CMD_SOF) {
-                s_bulk_start_ms = (uint16_t)LSBSTIM->CNT;
+                s_bulk_start_tick = (uint16_t)LSBSTIM->CNT;
                 s_state = ST_CMD;
             }
             break;
@@ -326,8 +331,8 @@ void cmd_uart_poll(void)
             s_cmd = b;
             if (b == CMD_SM4_BULK || b == CMD_SM3_BULK) {
                 s_bulk_need = 0;
-                s_bulk_last_ms = (uint16_t)LSBSTIM->CNT;
-                s_bulk_timeout_ms = CMD_BULK_SLACK_MS;
+                s_bulk_last_tick = (uint16_t)LSBSTIM->CNT;
+                s_bulk_timeout_tick = CMD_BULK_SLACK_TICKS;
                 s_state = ST_BULK_LEN0;
             } else {
                 s_state = ST_LEN_H;
@@ -387,7 +392,7 @@ void cmd_uart_poll(void)
                 s_state = ST_SOF;
             } else {
                 /* 长度合法后扩大整帧预算，起点仍为原始帧头。 */
-                s_bulk_timeout_ms = CMD_BULK_TOTAL_MS(s_bulk_need);
+                s_bulk_timeout_tick = CMD_BULK_TOTAL_TICKS(s_bulk_need);
                 s_state = ST_BULK_DATA;
             }
             break;

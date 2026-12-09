@@ -10,7 +10,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-#define CRYPTO_BUSY_GPIO    PA05
+#define CRYPTO_BUSY_GPIO    PH00
 
 typedef int8_t (*cmd_handler_t)(const uint8_t *in, uint16_t in_len,
                                 uint8_t *out, uint16_t *out_len);

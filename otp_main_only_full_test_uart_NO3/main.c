@@ -3,6 +3,7 @@
 #include "ls_hal_sm4.h"
 #include "platform.h"
 #include "ls_soc_gpio.h"
+#include "ls_soc_pinmux.h"
 #include "log.h"
 #include "otp_patch.h"
 #include "ls_hal_sha.h"
@@ -861,9 +862,12 @@ int main()
 	// HAL_SM4_Init();
 	LOG_I("init finished");
 
-	/* PA05：SM2/SM3/SM4 运算状态输出，默认低 */
-	io_cfg_output(PA05);
-	io_clr_pin(PA05);
+	/* PH00：SM2/SM3/SM4 运算状态输出，默认低。
+	 * PH00 与 SPI2_MON_I02 复用，先关闭所有复用功能再切 GPIO。 */
+	per_func_disable_all(PH00);
+	per_func0_set(PH00, 0);
+	io_cfg_output(PH00);
+	io_clr_pin(PH00);
 
 	/*后让看门狗不复位*/
 	uint32_t before = READ_REG(*(volatile uint32_t *)0x400A7C00);//0x400A7C00:wdg clk
